@@ -1,18 +1,16 @@
-# Secrets
+# Secrets — never commit real connection details
 .env
-.env.*
-!.env.example
+.streamlit/secrets.toml
 
 # Python
-__pycache__/
-*.py[cod]
 .venv/
 venv/
+__pycache__/
+*.py[cod]
 *.egg-info/
+.pytest_cache/
 
-# Streamlit / IDE / OS
-.streamlit/secrets.toml
-.vscode/
-.idea/
+# Tooling / OS
 .DS_Store
 Thumbs.db
+*.log

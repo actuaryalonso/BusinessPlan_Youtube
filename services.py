@@ -1,663 +1,327 @@
-"""Service layer for batch administration, assumption edits and uploads.
+"""Business services between the Streamlit pages and the database/engine.
 
-The Streamlit front end calls these functions instead of issuing SQL directly.
-All multi-row writes run in a single transaction.
+Read functions are cached for a short TTL and always query ADS views.
+Write functions keep batch snapshots, calculations and the run log consistent.
 """
 from __future__ import annotations
 
 import math
-import re
 import time
 from datetime import datetime
-from typing import Any, Iterable
+from typing import Any
 
 import pandas as pd
-from sqlalchemy import text
-from sqlalchemy.engine import Connection
+import streamlit as st
 
 import config
-from db import fetch_all, get_engine, read_sql, write_run_log
-from excel_io import ParsedUpload
-
-QUARTER_RE = re.compile(r"^\d{4}Q[1-4]$")
-NO_COPY_LABEL = "None (empty batch)"
+import db
+import main
 
 
-# ---------------------------------------------------------------------------
-# Batch helpers
-# ---------------------------------------------------------------------------
-def batch_key(quarter: str, round_no: int) -> str:
-    return f"{str(quarter).strip()}|{int(round_no)}"
+class ServiceError(RuntimeError):
+    """A user-facing business rule or persistence error."""
 
 
-def parse_batch_key(key: str) -> tuple[str, int]:
-    quarter, round_text = str(key).split("|", 1)
-    return quarter.strip(), int(round_text)
-
-
-def _is_blank(value: Any) -> bool:
-    if value is None:
-        return True
-    try:
-        if pd.isna(value):
-            return True
-    except (TypeError, ValueError):
-        return False
-    return isinstance(value, str) and not value.strip()
-
-
-def format_batch_label(row: Any) -> str:
-    """Human friendly batch label used across the app and selectboxes."""
-    def _get(name: str) -> Any:
-        if isinstance(row, dict):
-            return row.get(name)
-        return row[name] if name in row else None
-
-    quarter = str(_get("valuation_quarter")).strip()
-    round_no = int(_get("valuation_round"))
-    label = f"{quarter} · R{round_no}"
-    name = _get("batch_name")
-    if not _is_blank(name):
-        label += f" — {str(name).strip()}"
-    return label
-
-
-def validate_quarter_round(quarter: Any, round_no: Any) -> tuple[str, int]:
-    q = str(quarter).strip().upper()
-    if not QUARTER_RE.match(q):
-        raise ValueError(
-            "Valuation quarter must look like 2027Q1 (YYYYQn, where n is 1-4)."
-        )
-    try:
-        r = int(round_no)
-    except (TypeError, ValueError):
-        raise ValueError("Valuation round must be a positive whole number.") from None
-    if r < 1 or float(round_no) != r:
-        raise ValueError("Valuation round must be a positive whole number.")
-    return q, r
-
-
-def get_batches() -> pd.DataFrame:
-    """Batch summary from the ADS view, oldest first."""
-    return read_sql(
-        "SELECT * FROM ads_batch_summary ORDER BY valuation_quarter, valuation_round"
-    )
-
-
-def get_batch(quarter: str, round_no: int) -> dict[str, Any] | None:
-    rows = fetch_all(
-        "SELECT * FROM ads_batch_summary "
-        "WHERE valuation_quarter = :q AND valuation_round = :r",
-        {"q": quarter, "r": int(round_no)},
-    )
-    return rows[0] if rows else None
+class ValidationError(ServiceError):
+    """Raised when user input fails validation (nothing is written)."""
 
 
 # ---------------------------------------------------------------------------
-# ODS exports (template / editing)
+# Cache-aware reads (ADS views only)
 # ---------------------------------------------------------------------------
-def export_lob() -> pd.DataFrame:
-    return read_sql(
-        "SELECT bp_code, region, lob, `type`, nature FROM ods_lob ORDER BY id"
-    )
+def invalidate_cache() -> None:
+    """Drop all cached reads after a write."""
+    st.cache_data.clear()
 
 
-def export_data_nb(quarter: str, round_no: int) -> pd.DataFrame:
-    return read_sql(
-        """
-        SELECT valuation_quarter, valuation_round, bp_code, assumption_type,
-               UY AS uy, UQ AS uq, in_value
-        FROM ods_data_nb
-        WHERE valuation_quarter = :q AND valuation_round = :r
-        ORDER BY bp_code, UY, UQ, FIELD(assumption_type, 'EPI', 'LR', 'AcqR')
-        """,
-        {"q": quarter, "r": int(round_no)},
-    )
+@st.cache_data(ttl=config.CACHE_TTL_SECONDS, show_spinner=False)
+def get_batch_summary() -> pd.DataFrame:
+    return db.fetch_batch_summary()
 
 
-def export_pattern(quarter: str, round_no: int) -> pd.DataFrame:
-    return read_sql(
-        """
-        SELECT valuation_quarter, valuation_round, bp_code, assumption_type,
-               ri_basis, DQ AS dq, in_value
-        FROM ods_pattern
-        WHERE valuation_quarter = :q AND valuation_round = :r
-        ORDER BY bp_code,
-                 FIELD(assumption_type, 'Written Pattern', 'Earned Pattern', 'Payment Pattern'),
-                 ri_basis, DQ
-        """,
-        {"q": quarter, "r": int(round_no)},
-    )
+@st.cache_data(ttl=config.CACHE_TTL_SECONDS, show_spinner=False)
+def get_filter_options() -> dict[str, list[str]]:
+    dim = db.fetch_filter_lob_dimension()
+    options: dict[str, list[str]] = {}
+    for _, column in config.FILTERS:
+        if dim.empty or column not in dim.columns:
+            options[column] = []
+        else:
+            values = dim[column].dropna().astype(str).unique().tolist()
+            options[column] = sorted(values)
+    return options
 
 
-def get_editable_inputs(quarter: str, round_no: int) -> pd.DataFrame:
-    """One row per bp_code / UY / UQ with editable EPI, LR and AcqR columns."""
-    df = read_sql(
-        """
-        SELECT
-            bp_code,
-            UY AS uy,
-            UQ AS uq,
-            MAX(CASE WHEN assumption_type = 'EPI' THEN in_value END) AS EPI,
-            MAX(CASE WHEN assumption_type = 'LR' THEN in_value END) AS LR,
-            MAX(CASE WHEN assumption_type = 'AcqR' THEN in_value END) AS AcqR
-        FROM ods_data_nb
-        WHERE valuation_quarter = :q AND valuation_round = :r
-        GROUP BY bp_code, UY, UQ
-        ORDER BY bp_code, UY, UQ
-        """,
-        {"q": quarter, "r": int(round_no)},
-    )
-    return df
+@st.cache_data(ttl=config.CACHE_TTL_SECONDS, show_spinner=False)
+def get_ods_tables() -> dict[str, pd.DataFrame]:
+    return db.fetch_ods_tables()
+
+
+@st.cache_data(ttl=config.CACHE_TTL_SECONDS, show_spinner=False)
+def get_assumption_detail(batch_id: int) -> pd.DataFrame:
+    return db.fetch_assumption_detail(batch_id)
+
+
+@st.cache_data(ttl=config.CACHE_TTL_SECONDS, show_spinner=False)
+def get_uy_result(batch_id: int) -> pd.DataFrame:
+    return db.fetch_uy_result(batch_id)
+
+
+@st.cache_data(ttl=config.CACHE_TTL_SECONDS, show_spinner=False)
+def get_fy_result(batch_id: int) -> pd.DataFrame:
+    return db.fetch_fy_result(batch_id)
+
+
+@st.cache_data(ttl=config.CACHE_TTL_SECONDS, show_spinner=False)
+def get_fy_quarterly(batch_id: int) -> pd.DataFrame:
+    return db.fetch_fy_quarterly(batch_id)
+
+
+@st.cache_data(ttl=config.CACHE_TTL_SECONDS, show_spinner=False)
+def get_fy_by_source(batch_id: int) -> pd.DataFrame:
+    return db.fetch_fy_by_source(batch_id)
+
+
+@st.cache_data(ttl=config.CACHE_TTL_SECONDS, show_spinner=False)
+def get_run_log(limit: int = 100) -> pd.DataFrame:
+    return db.fetch_run_log(limit)
 
 
 # ---------------------------------------------------------------------------
-# Native-type helpers
+# Seeding
 # ---------------------------------------------------------------------------
-def _native(value: Any) -> Any:
-    if value is None:
-        return None
-    try:
-        if pd.isna(value):
-            return None
-    except (TypeError, ValueError):
-        pass
-    return value.item() if hasattr(value, "item") else value
-
-
-def _records(df: pd.DataFrame, columns: Iterable[str]) -> list[dict[str, Any]]:
-    cols = list(columns)
-    records: list[dict[str, Any]] = []
-    if df.empty:
-        return records
-    for values in df[cols].itertuples(index=False, name=None):
-        records.append({col: _native(val) for col, val in zip(cols, values)})
-    return records
-
-
-def _batch_exists(conn: Connection, quarter: str, round_no: int) -> bool:
-    return bool(
-        conn.execute(
-            text(
-                "SELECT 1 FROM ods_batch "
-                "WHERE valuation_quarter = :q AND valuation_round = :r"
-            ),
-            {"q": quarter, "r": round_no},
-        ).scalar()
-    )
+def seed_demo_if_needed() -> None:
+    """First-run seed: Batch A from ODS and Batch B as a copy of Batch A."""
+    if db.get_meta(config.META_SEEDED) == "1":
+        return
+    batches = db.list_batches_raw()
+    if batches.empty:
+        counts = db.ods_counts()
+        # Only seed when the ODS inputs are populated; otherwise the user
+        # uploads inputs first and creates batches manually.
+        if counts["lob"] > 0 and counts["nb"] > 0 and counts["pattern"] > 0:
+            batch_a_id, _ = create_batch(
+                config.DEFAULT_BATCH_A,
+                "Baseline plan — initial ODS inputs",
+                source_batch_id=None,
+                trigger="Seed",
+            )
+            create_batch(
+                config.DEFAULT_BATCH_B,
+                "Working scenario — copy of Batch A for assumption updates",
+                source_batch_id=batch_a_id,
+                trigger="Seed",
+            )
+    db.set_meta(config.META_SEEDED, "1")
+    invalidate_cache()
 
 
 # ---------------------------------------------------------------------------
 # Batch administration
 # ---------------------------------------------------------------------------
 def create_batch(
-    valuation_quarter: Any,
-    valuation_round: Any,
-    copy_from: str | None = None,
-    batch_name: str | None = None,
+    name: str,
     description: str | None = None,
-    created_by: str = "streamlit",
-) -> dict[str, Any]:
-    """Create a batch, optionally copying assumptions and patterns from another."""
-    q, r = validate_quarter_round(valuation_quarter, valuation_round)
-    name = None if _is_blank(batch_name) else str(batch_name).strip()[:120]
-    desc = None if _is_blank(description) else str(description).strip()[:500]
+    source_batch_id: int | None = None,
+    trigger: str = "Batch Administration",
+) -> tuple[int, main.BatchRunSummary]:
+    """Create a batch (snapshot copied from ODS or an existing batch) and calculate it."""
+    clean_name = (name or "").strip()
+    clean_desc = (description or "").strip() or None
+    if not clean_name:
+        raise ValidationError("Batch name is required.")
+    if len(clean_name) > 100:
+        raise ValidationError("Batch name must be 100 characters or fewer.")
+    if clean_desc and len(clean_desc) > 255:
+        raise ValidationError("Description must be 255 characters or fewer.")
 
-    copy_q: str | None = None
-    copy_r: int | None = None
-    if copy_from and copy_from != NO_COPY_LABEL:
-        copy_q, copy_r = parse_batch_key(copy_from)
-        if copy_q == q and copy_r == r:
-            raise ValueError("A new batch cannot be copied from itself.")
+    batches = db.list_batches_raw()
+    if not batches.empty and (batches["batch_name"].str.lower() == clean_name.lower()).any():
+        raise ValidationError(f"A batch named '{clean_name}' already exists. Choose another name.")
 
-    started_at = datetime.now()
-    started_perf = time.perf_counter()
-    with get_engine().begin() as conn:
-        if _batch_exists(conn, q, r):
-            raise ValueError(f"Batch {q} R{r} already exists.")
-        if copy_q is not None and not _batch_exists(conn, copy_q, int(copy_r)):
-            raise ValueError(f"Source batch {copy_q} R{copy_r} was not found.")
-
-        conn.execute(
-            text(
-                """
-                INSERT INTO ods_batch (
-                    valuation_quarter, valuation_round, batch_name, description,
-                    copied_from_quarter, copied_from_round, created_at, created_by
-                ) VALUES (
-                    :q, :r, :name, :description,
-                    :copy_q, :copy_r, :created_at, :created_by
-                )
-                """
-            ),
-            {
-                "q": q,
-                "r": r,
-                "name": name,
-                "description": desc,
-                "copy_q": copy_q,
-                "copy_r": copy_r,
-                "created_at": started_at,
-                "created_by": created_by,
-            },
-        )
-
-        copied_data = 0
-        copied_pattern = 0
-        if copy_q is not None:
-            res = conn.execute(
-                text(
-                    """
-                    INSERT INTO ods_data_nb (
-                        valuation_quarter, valuation_round, bp_code,
-                        assumption_type, UY, UQ, in_value
-                    )
-                    SELECT :q, :r, bp_code, assumption_type, UY, UQ, in_value
-                    FROM ods_data_nb
-                    WHERE valuation_quarter = :copy_q AND valuation_round = :copy_r
-                    """
-                ),
-                {"q": q, "r": r, "copy_q": copy_q, "copy_r": int(copy_r)},
+    source_batch = None
+    if source_batch_id is not None:
+        match = batches.loc[batches["batch_id"] == source_batch_id]
+        if match.empty:
+            raise ValidationError("The selected source batch no longer exists.")
+        source_batch = match.iloc[0]
+        source_label = f"Copy of {source_batch['batch_name']}"
+    else:
+        source_label = "ODS raw inputs (current)"
+        counts = db.ods_counts()
+        if counts["lob"] == 0 or counts["nb"] == 0:
+            raise ValidationError(
+                "ODS has no LOB or new-business inputs to copy. "
+                "Upload inputs on the Data Management page first."
             )
-            copied_data = max(int(res.rowcount or 0), 0)
 
-            res = conn.execute(
-                text(
-                    """
-                    INSERT INTO ods_pattern (
-                        valuation_quarter, valuation_round, bp_code,
-                        assumption_type, ri_basis, DQ, in_value
-                    )
-                    SELECT :q, :r, bp_code, assumption_type, ri_basis, DQ, in_value
-                    FROM ods_pattern
-                    WHERE valuation_quarter = :copy_q AND valuation_round = :copy_r
-                    """
-                ),
-                {"q": q, "r": r, "copy_q": copy_q, "copy_r": int(copy_r)},
-            )
-            copied_pattern = max(int(res.rowcount or 0), 0)
-
-        duration_ms = int((time.perf_counter() - started_perf) * 1000)
-        if copy_q is not None:
-            message = (
-                f"Created batch {q} R{r} copied from {copy_q} R{copy_r}: "
-                f"{copied_data} assumption row(s), {copied_pattern} pattern row(s)."
-            )
+    batch_id = db.create_batch_record(clean_name, clean_desc, source_label)
+    try:
+        if source_batch_id is None:
+            copied = db.copy_snapshot_from_ods(batch_id)
         else:
-            message = f"Created empty batch {q} R{r}."
-        run_id = write_run_log(
-            conn,
-            quarter=q,
-            round_no=r,
-            run_type="BATCH_CREATE",
-            status="SUCCESS",
-            started_at=started_at,
-            finished_at=datetime.now(),
-            duration_ms=duration_ms,
-            rows_read=copied_data + copied_pattern,
-            rows_written=copied_data + copied_pattern,
-            message=message,
-        )
-
-    return {
-        "valuation_quarter": q,
-        "valuation_round": r,
-        "batch_key": batch_key(q, r),
-        "copied_from": copy_from if copy_q is not None else None,
-        "copied_data_rows": copied_data,
-        "copied_pattern_rows": copied_pattern,
-        "run_id": int(run_id),
-    }
-
-
-def delete_batch(valuation_quarter: str, valuation_round: int) -> dict[str, Any]:
-    """Delete a batch and all of its ODS rows and DWD outputs.
-
-    Run-log rows are retained as an audit trail. At least one batch must remain.
-    """
-    q = str(valuation_quarter).strip().upper()
-    r = int(valuation_round)
-    started_at = datetime.now()
-    started_perf = time.perf_counter()
-    params = {"q": q, "r": r}
-
-    with get_engine().begin() as conn:
-        if not _batch_exists(conn, q, r):
-            raise ValueError(f"Batch {q} R{r} does not exist.")
-        total = int(conn.execute(text("SELECT COUNT(*) FROM ods_batch")).scalar() or 0)
-        if total <= 1:
-            raise ValueError(
-                "At least one batch must remain. Create another batch before "
-                "deleting this one."
+            copied = db.copy_snapshot_from_batch(batch_id, source_batch_id)
+        if copied["lob"] == 0 or copied["nb"] == 0 or copied["pattern"] == 0:
+            raise ValidationError(
+                "The selected source contains no LOB, new-business or pattern inputs to copy. "
+                "Nothing was created."
             )
-
-        deleted: dict[str, int] = {}
-        for table in (
-            "ods_data_nb",
-            "ods_pattern",
-            "dwd_uy_result",
-            "dwd_fy_result",
-        ):
-            res = conn.execute(
-                text(
-                    f"DELETE FROM `{table}` "
-                    "WHERE valuation_quarter = :q AND valuation_round = :r"
-                ),
-                params,
-            )
-            deleted[table] = max(int(res.rowcount or 0), 0)
-        res = conn.execute(
-            text(
-                "DELETE FROM ods_batch "
-                "WHERE valuation_quarter = :q AND valuation_round = :r"
-            ),
-            params,
-        )
-        deleted["ods_batch"] = max(int(res.rowcount or 0), 0)
-
-        duration_ms = int((time.perf_counter() - started_perf) * 1000)
-        message = (
-            f"Deleted batch {q} R{r}: "
-            f"{deleted['ods_data_nb']} assumption row(s), "
-            f"{deleted['ods_pattern']} pattern row(s), "
-            f"{deleted['dwd_uy_result']} UY result row(s), "
-            f"{deleted['dwd_fy_result']} FY result row(s)."
-        )
-        run_id = write_run_log(
-            conn,
-            quarter=q,
-            round_no=r,
-            run_type="BATCH_DELETE",
-            status="SUCCESS",
-            started_at=started_at,
-            finished_at=datetime.now(),
-            duration_ms=duration_ms,
-            rows_read=deleted["ods_data_nb"] + deleted["ods_pattern"],
-            rows_written=0,
-            message=message,
-        )
-
-    return {"valuation_quarter": q, "valuation_round": r, "deleted": deleted, "run_id": int(run_id)}
-
-
-# ---------------------------------------------------------------------------
-# Assumption updates
-# ---------------------------------------------------------------------------
-def update_assumptions(
-    valuation_quarter: str,
-    valuation_round: int,
-    changes: list[dict[str, Any]],
-) -> dict[str, Any]:
-    """Persist EPI/LR/AcqR cell edits for one batch.
-
-    Each change: {bp_code, UY, UQ, assumption_type, in_value}.
-    """
-    if not changes:
-        raise ValueError("No changes to save.")
-    q = str(valuation_quarter).strip().upper()
-    r = int(valuation_round)
-    started_at = datetime.now()
-    started_perf = time.perf_counter()
-
-    prepared: list[dict[str, Any]] = []
-    descriptions: list[str] = []
-    for change in changes:
-        bp_code = str(change["bp_code"]).strip()
-        uy = int(change["UY"])
-        uq = int(change["UQ"])
-        atype = str(change["assumption_type"]).strip()
-        if atype not in config.ASSUMPTION_TYPE_SET:
-            raise ValueError(f"Unsupported assumption type: {atype}.")
+        summary = main.run_batch_calculation(batch_id, trigger=trigger)
+    except Exception:
+        # Do not leave a half-created, input-less batch behind.
         try:
-            value = float(change["in_value"])
-        except (TypeError, ValueError):
-            raise ValueError(
-                f"{bp_code} UY {uy} Q{uq} {atype}: value is not numeric."
-            ) from None
-        if not math.isfinite(value) or value < 0:
-            raise ValueError(
-                f"{bp_code} UY {uy} Q{uq} {atype}: value must be a finite, "
-                f"non-negative number."
-            )
-        prepared.append(
-            {
-                "q": q,
-                "r": r,
-                "bp_code": bp_code,
-                "UY": uy,
-                "UQ": uq,
-                "assumption_type": atype,
-                "in_value": value,
-            }
-        )
-        descriptions.append(f"{bp_code} UY{uy} Q{uq} {atype}={value:.6g}")
+            db.delete_batch_record(batch_id)
+        except Exception:
+            pass
+        raise
+    finally:
+        invalidate_cache()
+    return batch_id, summary
 
-    with get_engine().begin() as conn:
-        if not _batch_exists(conn, q, r):
-            raise ValueError(f"Batch {q} R{r} does not exist.")
-        for item in prepared:
-            res = conn.execute(
-                text(
-                    """
-                    UPDATE ods_data_nb
-                    SET in_value = :in_value
-                    WHERE valuation_quarter = :q
-                      AND valuation_round = :r
-                      AND bp_code = :bp_code
-                      AND assumption_type = :assumption_type
-                      AND UY = :UY
-                      AND UQ = :UQ
-                    """
-                ),
-                item,
-            )
-            if res.rowcount == 0:
-                exists = conn.execute(
-                    text(
-                        """
-                        SELECT 1 FROM ods_data_nb
-                        WHERE valuation_quarter = :q AND valuation_round = :r
-                          AND bp_code = :bp_code AND assumption_type = :assumption_type
-                          AND UY = :UY AND UQ = :UQ
-                        """
-                    ),
-                    item,
-                ).scalar()
-                if not exists:
-                    raise ValueError(
-                        f"Input row not found for {item['bp_code']} UY {item['UY']} "
-                        f"Q{item['UQ']} {item['assumption_type']}."
-                    )
-        message = "Updated " + "; ".join(descriptions) + "."
-        duration_ms = int((time.perf_counter() - started_perf) * 1000)
-        run_id = write_run_log(
-            conn,
-            quarter=q,
-            round_no=r,
-            run_type="ASSUMPTION_UPDATE",
-            status="SUCCESS",
-            started_at=started_at,
-            finished_at=datetime.now(),
-            duration_ms=duration_ms,
-            rows_read=len(prepared),
-            rows_written=len(prepared),
-            message=message[:60000],
-            warnings=None,
-        )
 
-    return {"batch_key": batch_key(q, r), "updated": len(prepared), "run_id": int(run_id)}
+def delete_batch(batch_id: int) -> str:
+    """Delete a batch and its inputs/results. Run-log history is retained."""
+    batch = db.get_batch(batch_id)
+    if batch is None:
+        raise ValidationError("The selected batch no longer exists.")
+    deleted = db.delete_batch_record(batch_id)
+    if not deleted:
+        raise ValidationError("The selected batch no longer exists.")
+    invalidate_cache()
+    return str(batch["batch_name"])
 
 
 # ---------------------------------------------------------------------------
-# Upload application
+# Business plan: assumption update + recalculation
 # ---------------------------------------------------------------------------
-def apply_upload(
-    upload: ParsedUpload,
-    valuation_quarter: str,
-    valuation_round: int,
-    actor: str = "streamlit",
-) -> dict[str, Any]:
-    """Write a validated upload to ODS for the target batch.
+def update_batch_assumptions(
+    batch_id: int,
+    updates: pd.DataFrame,
+    trigger: str = "Business Plan",
+) -> main.BatchRunSummary:
+    """Validate and save wide assumption edits for one batch, then recalculate it.
 
-    ods_lob rows are upserted by bp_code. ods_data_nb and ods_pattern rows
-    replace the target batch's rows for each sheet present in the workbook.
+    ``updates`` must contain ``bp_code, UY, UQ, EPI, LR, AcqR`` (LR and AcqR as
+    decimals). Every key must already exist in the batch snapshot.
     """
-    if not upload.ok:
-        raise ValueError("The workbook has validation errors; fix them before applying.")
-    if not (upload.has_lob or upload.has_data or upload.has_pattern):
-        raise ValueError("The workbook contains no ODS sheets to apply.")
+    required = {"bp_code", "UY", "UQ", "EPI", "LR", "AcqR"}
+    missing = required - set(updates.columns)
+    if missing:
+        raise ValidationError("Assumption update is missing columns: " + ", ".join(sorted(missing)))
+    if updates.empty:
+        raise ValidationError("There are no assumptions to update.")
+    if db.get_batch(batch_id) is None:
+        raise ValidationError("The selected batch no longer exists.")
 
-    q = str(valuation_quarter).strip().upper()
-    r = int(valuation_round)
-    started_at = datetime.now()
-    started_perf = time.perf_counter()
-
-    lob_count = data_count = pattern_count = 0
-    with get_engine().begin() as conn:
-        if not _batch_exists(conn, q, r):
-            raise ValueError(f"Target batch {q} R{r} does not exist.")
-
-        if upload.has_lob and not upload.lob.empty:
-            lob_records = _records(upload.lob, ["bp_code", "region", "lob", "type", "nature"])
-            conn.execute(
-                text(
-                    """
-                    INSERT INTO ods_lob (bp_code, region, lob, `type`, nature)
-                    VALUES (:bp_code, :region, :lob, :type, :nature)
-                    ON DUPLICATE KEY UPDATE
-                        region = VALUES(region),
-                        lob = VALUES(lob),
-                        `type` = VALUES(`type`),
-                        nature = VALUES(nature)
-                    """
-                ),
-                lob_records,
-            )
-            lob_count = len(lob_records)
-
-        if upload.has_data and not upload.data_nb.empty:
-            conn.execute(
-                text(
-                    "DELETE FROM ods_data_nb "
-                    "WHERE valuation_quarter = :q AND valuation_round = :r"
-                ),
-                {"q": q, "r": r},
-            )
-            data_records = []
-            for record in _records(upload.data_nb, [*_data_cols()]):
-                data_records.append(
-                    {
-                        "valuation_quarter": q,
-                        "valuation_round": r,
-                        "bp_code": record["bp_code"],
-                        "assumption_type": record["assumption_type"],
-                        "UY": int(record["uy"]),
-                        "UQ": int(record["uq"]),
-                        "in_value": float(record["in_value"]),
-                    }
-                )
-            conn.execute(
-                text(
-                    """
-                    INSERT INTO ods_data_nb (
-                        valuation_quarter, valuation_round, bp_code,
-                        assumption_type, UY, UQ, in_value
-                    ) VALUES (
-                        :valuation_quarter, :valuation_round, :bp_code,
-                        :assumption_type, :UY, :UQ, :in_value
-                    )
-                    """
-                ),
-                data_records,
-            )
-            data_count = len(data_records)
-
-        if upload.has_pattern and not upload.pattern.empty:
-            conn.execute(
-                text(
-                    "DELETE FROM ods_pattern "
-                    "WHERE valuation_quarter = :q AND valuation_round = :r"
-                ),
-                {"q": q, "r": r},
-            )
-            pattern_records = []
-            for record in _records(upload.pattern, [*_pattern_cols()]):
-                pattern_records.append(
-                    {
-                        "valuation_quarter": q,
-                        "valuation_round": r,
-                        "bp_code": record["bp_code"],
-                        "assumption_type": record["assumption_type"],
-                        "ri_basis": record["ri_basis"],
-                        "DQ": int(record["dq"]),
-                        "in_value": float(record["in_value"]),
-                    }
-                )
-            conn.execute(
-                text(
-                    """
-                    INSERT INTO ods_pattern (
-                        valuation_quarter, valuation_round, bp_code,
-                        assumption_type, ri_basis, DQ, in_value
-                    ) VALUES (
-                        :valuation_quarter, :valuation_round, :bp_code,
-                        :assumption_type, :ri_basis, :DQ, :in_value
-                    )
-                    """
-                ),
-                pattern_records,
-            )
-            pattern_count = len(pattern_records)
-
-        message = (
-            f"Uploaded inputs to batch {q} R{r}: {lob_count} LOB dimension row(s), "
-            f"{data_count} assumption row(s), {pattern_count} pattern row(s)."
-        )
-        duration_ms = int((time.perf_counter() - started_perf) * 1000)
-        run_id = write_run_log(
-            conn,
-            quarter=q,
-            round_no=r,
-            run_type="UPLOAD",
-            status="SUCCESS",
-            started_at=started_at,
-            finished_at=datetime.now(),
-            duration_ms=duration_ms,
-            rows_read=data_count + pattern_count + lob_count,
-            rows_written=data_count + pattern_count + lob_count,
-            message=message,
-            warnings="\n".join(upload.warnings) if upload.warnings else None,
-        )
-
-    return {
-        "batch_key": batch_key(q, r),
-        "lob_rows": lob_count,
-        "data_rows": data_count,
-        "pattern_rows": pattern_count,
-        "run_id": int(run_id),
-        "warnings": list(upload.warnings),
+    existing = db.fetch_assumption_detail(batch_id)
+    existing_keys = {
+        (str(r.bp_code), int(r.UY), int(r.UQ), str(r.assumption_type))
+        for r in existing.itertuples(index=False)
     }
 
+    rows: list[dict[str, Any]] = []
+    for rec in updates.itertuples(index=False):
+        try:
+            bp_code = str(rec.bp_code)
+            uy = int(rec.UY)
+            uq = int(rec.UQ)
+        except (TypeError, ValueError) as exc:
+            raise ValidationError("Assumption rows contain invalid keys.") from exc
+        for measure in config.ASSUMPTION_TYPES:
+            try:
+                value = float(getattr(rec, measure))
+            except (TypeError, ValueError) as exc:
+                raise ValidationError(f"{uy}Q{uq} {measure} must be numeric.") from exc
+            if not math.isfinite(value):
+                raise ValidationError(f"{uy}Q{uq} {measure} must be a number.")
+            low, high = config.BOUNDS[measure]
+            if value < low or (high is not None and value > high):
+                if high is None:
+                    raise ValidationError(f"{uy}Q{uq} {measure} must be >= {low:g}.")
+                raise ValidationError(
+                    f"{uy}Q{uq} {measure} must be between {low:g} and {high:g}."
+                )
+            if (bp_code, uy, uq, measure) not in existing_keys:
+                raise ValidationError(
+                    f"{uy}Q{uq} {measure} does not exist in this batch and cannot be added here."
+                )
+            rows.append(
+                {
+                    "batch_id": batch_id,
+                    "bp_code": bp_code,
+                    "UY": uy,
+                    "UQ": uq,
+                    "assumption_type": measure,
+                    "in_value": value,
+                }
+            )
 
-def _data_cols() -> tuple[str, ...]:
-    return (
-        "valuation_quarter",
-        "valuation_round",
-        "bp_code",
-        "assumption_type",
-        "uy",
-        "uq",
-        "in_value",
+    db.update_batch_assumptions(rows)
+    try:
+        summary = main.run_batch_calculation(batch_id, trigger=trigger)
+    finally:
+        invalidate_cache()
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# Data management: run engine, load ODS inputs
+# ---------------------------------------------------------------------------
+def run_calculation(batch_id: int | None = None, trigger: str = "Data Management") -> list[main.BatchRunSummary]:
+    """Recalculate one batch or all batches."""
+    try:
+        if batch_id is None:
+            return main.run_all_batches(trigger=trigger)
+        return [main.run_batch_calculation(batch_id, trigger=trigger)]
+    finally:
+        invalidate_cache()
+
+
+def load_ods_inputs(lobs: pd.DataFrame, nb: pd.DataFrame, patterns: pd.DataFrame, trigger: str = "Data Management") -> dict[str, int]:
+    """Replace the ODS raw input tables with a validated upload and log the load."""
+    started_at = datetime.now()
+    t0 = time.perf_counter()
+    status = config.RUN_SUCCESS
+    message = ""
+    try:
+        counts = db.replace_ods(lobs, nb, patterns)
+        message = (
+            f"Loaded ODS inputs — ods_lob: {counts['lob']} rows, ods_data_nb: {counts['nb']} rows, "
+            f"ods_pattern: {counts['pattern']} rows. Existing batches keep their input snapshots; "
+            "create a new batch from ODS to use this upload."
+        )
+    except Exception as exc:
+        status = config.RUN_FAILED
+        message = f"ODS load failed: {db.sanitize_error(exc)}"
+        finished_at = datetime.now()
+        try:
+            db.insert_run_log(
+                run_type=config.RUN_TYPE_ODS_LOAD,
+                batch_id=None,
+                batch_name=None,
+                trigger_source=trigger,
+                status=status,
+                started_at=started_at,
+                finished_at=finished_at,
+                duration_ms=int((time.perf_counter() - t0) * 1000),
+                message=message,
+            )
+        except Exception:
+            pass
+        invalidate_cache()
+        raise ServiceError(message) from exc
+
+    finished_at = datetime.now()
+    db.insert_run_log(
+        run_type=config.RUN_TYPE_ODS_LOAD,
+        batch_id=None,
+        batch_name=None,
+        trigger_source=trigger,
+        status=status,
+        started_at=started_at,
+        finished_at=finished_at,
+        duration_ms=int((time.perf_counter() - t0) * 1000),
+        message=message,
     )
-
-
-def _pattern_cols() -> tuple[str, ...]:
-    return (
-        "valuation_quarter",
-        "valuation_round",
-        "bp_code",
-        "assumption_type",
-        "ri_basis",
-        "dq",
-        "in_value",
-    )
+    invalidate_cache()
+    return counts

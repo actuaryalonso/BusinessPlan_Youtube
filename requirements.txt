@@ -1,6 +1,7 @@
-pymysql>=1.1
-SQLAlchemy>=2.0
+streamlit>=1.36
 pandas>=2.0
-streamlit>=1.68
+numpy>=1.26
+SQLAlchemy>=2.0
+PyMySQL>=1.1
 python-dotenv>=1.0
 openpyxl>=3.1

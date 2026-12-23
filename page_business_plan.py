@@ -1,266 +1,249 @@
-"""Page 2 · Business Plan: edit Batch B assumptions, compare EPI/LR/AcqR by UY."""
+"""Page 2 — Business Plan: update Batch B assumptions and compare with Batch A."""
 from __future__ import annotations
 
-import math
-from typing import Any
-
+import numpy as np
 import pandas as pd
 import streamlit as st
 
+import config
+import db
 import services
-from main import run_batch
-from services import parse_batch_key
-from ui_common import (
-    A_LABEL,
-    B_LABEL,
-    DELTA_LABEL,
-    batch_options,
-    filter_result,
-    filtered_bp_codes,
-    invalidate_data,
-    is_blank,
-    load_dimensions,
-    load_uy_result,
-    page_header,
-    render_batch_selectors,
-    render_context,
-    set_flash,
-    sync_multi,
-)
-from ui_tables import (
-    aggregate_uy_inputs,
-    build_uy_input_comparison,
-    style_table,
-)
+import ui_common as ui
+import ui_tables as tables
 
 
-def _diff_edits(
-    original: pd.DataFrame, edited: pd.DataFrame
-) -> tuple[list[dict[str, Any]], list[str]]:
-    changes: list[dict[str, Any]] = []
-    invalid: list[str] = []
-    if edited is None or len(edited) != len(original):
-        return changes, ["The editor returned an unexpected number of rows; refresh the page."]
-    for i in range(len(original)):
-        bp_code = str(original.at[i, "bp_code"])
-        uy = int(original.at[i, "uy"])
-        uq = int(original.at[i, "uq"])
-        for field in ("EPI", "LR", "AcqR"):
-            old_raw = original.at[i, field]
-            new_raw = edited.iloc[i][field]
-            try:
-                old = float(old_raw)
-            except (TypeError, ValueError):
-                old = float("nan")
-            if is_blank(new_raw):
-                invalid.append(f"{bp_code} UY {uy} Q{uq} {field}: value cannot be blank.")
-                continue
-            try:
-                new = float(new_raw)
-            except (TypeError, ValueError):
-                invalid.append(f"{bp_code} UY {uy} Q{uq} {field}: value is not numeric.")
-                continue
-            if not math.isfinite(new) or new < 0:
-                invalid.append(
-                    f"{bp_code} UY {uy} Q{uq} {field}: must be a finite, non-negative number."
-                )
-                continue
-            if not math.isfinite(old) or abs(new - old) > 1e-12:
-                changes.append(
-                    {
-                        "bp_code": bp_code,
-                        "UY": uy,
-                        "UQ": uq,
-                        "assumption_type": field,
-                        "in_value": new,
-                    }
-                )
-    return changes, list(dict.fromkeys(invalid))
-
-
-def render(
-    batches: pd.DataFrame,
-    filters: dict[str, list[str]],
-) -> None:
-    page_header(
-        "Business Plan",
-        "Refine underwriting assumptions for the current plan and compare them with the prior batch.",
+def _editor_frame(detail: pd.DataFrame) -> pd.DataFrame:
+    """Wide editable frame (EPI, LR %, AcqR %) from long assumption detail rows."""
+    pivot = (
+        detail.pivot_table(
+            index=["bp_code", "UY", "UQ"],
+            columns="assumption_type",
+            values="in_value",
+            aggfunc="first",
+        )
+        .reset_index()
+        .sort_values(["bp_code", "UY", "UQ"])
+        .reset_index(drop=True)
     )
-    a_key, b_key = render_batch_selectors(batches)
-    if not a_key or not b_key:
-        st.info("Create a valuation batch first on Batch Administration.")
+    for measure in config.ASSUMPTION_TYPES:
+        if measure not in pivot.columns:
+            pivot[measure] = float("nan")
+    return pd.DataFrame(
+        {
+            "bp_code": pivot["bp_code"].astype(str),
+            "UY": pivot["UY"].astype(int),
+            "UQ": pivot["UQ"].astype(int),
+            "EPI": pd.to_numeric(pivot["EPI"], errors="coerce").astype(float),
+            "LR (%)": pd.to_numeric(pivot["LR"], errors="coerce").astype(float) * 100.0,
+            "AcqR (%)": pd.to_numeric(pivot["AcqR"], errors="coerce").astype(float) * 100.0,
+        }
+    )
+
+
+def _compare_editor(original: pd.DataFrame, edited: pd.DataFrame) -> tuple[bool, str | None]:
+    """Return (has_changes, blocking_message) for the edited assumption grid."""
+    has_changes = False
+    for col in ("EPI", "LR (%)", "AcqR (%)"):
+        before = pd.to_numeric(original[col], errors="coerce").astype(float)
+        after = pd.to_numeric(edited[col], errors="coerce").astype(float)
+        if after.isna().any():
+            return True, f"'{col}' contains a blank or non-numeric value. Enter a number or discard the edit."
+        if not np.allclose(before.to_numpy(), after.to_numpy(), rtol=0.0, atol=1e-9, equal_nan=True):
+            has_changes = True
+    return has_changes, None
+
+
+def _weighted(matrix: pd.DataFrame, measure: str) -> float:
+    epi = float(matrix["EPI"].sum())
+    if epi == 0.0:
+        return 0.0
+    return float((matrix["EPI"] * matrix[measure]).sum() / epi)
+
+
+def render(filters: dict[str, list[str]] | None = None) -> None:
+    ui.page_header("business_plan")
+    batches = services.get_batch_summary()
+    selected = ui.select_batches(batches, key_prefix="bp")
+    if selected is None:
         return
-    render_context(batches, filters, a_key, b_key)
+    batch_a, batch_b = selected
+    a_id, b_id = int(batch_a["batch_id"]), int(batch_b["batch_id"])
+    a_name, b_name = str(batch_a["batch_name"]), str(batch_b["batch_name"])
+    filters = filters or {}
 
-    _, labels = batch_options(batches)
-    qa, ra = parse_batch_key(a_key)
-    qb, rb = parse_batch_key(b_key)
-    dims = load_dimensions()
-    bp_codes = filtered_bp_codes(dims, filters)
+    detail_a = ui.apply_filters(services.get_assumption_detail(a_id), filters)
+    detail_b = ui.apply_filters(services.get_assumption_detail(b_id), filters)
+    mat_a = tables.aggregate_assumption_matrix(detail_a)
+    mat_b = tables.aggregate_assumption_matrix(detail_b)
 
-    # ---- Assumption update (Batch B) -----------------------------------
-    st.markdown("#### Assumption update")
-    st.caption(
-        f"Editing **Batch B — {labels.get(b_key, b_key)}**. EPI, LR and AcqR "
-        "are entered as decimals (LR 0.60 = 60 %, AcqR 0.20 = 20 %). Saving "
-        "writes to ODS and recalculates Batch B."
+    # ------------------------------------------------------------------
+    # 1. Assumption update for Batch B
+    # ------------------------------------------------------------------
+    ui.section_header(
+        "Update Batch B assumptions",
+        f"Edit EPI (USD 000), LR (%) and AcqR (%) for '{b_name}'. Saving writes to Batch B's "
+        "snapshot (not ODS) and recalculates Batch B immediately.",
     )
-    if not bp_codes:
-        st.info("No lines of business match the current portfolio filters.")
+    if detail_b.empty:
+        st.info(
+            "No new-business assumptions for Batch B match the current sidebar filters. "
+            "Adjust the filters or choose another batch."
+        )
     else:
-        inputs = services.get_editable_inputs(qb, rb)
-        if inputs.empty:
-            st.info(
-                f"Batch B — {labels.get(b_key, b_key)} — has no assumption rows "
-                "to edit. Copy an existing batch or upload inputs first."
+        editor_df = _editor_frame(detail_b)
+        editor_key = f"bp_editor_b_{b_id}"
+        with st.container(border=True):
+            edited_df = st.data_editor(
+                editor_df,
+                key=editor_key,
+                hide_index=True,
+                width="stretch",
+                disabled=["bp_code", "UY", "UQ"],
+                num_rows="fixed",
+                column_config={
+                    "bp_code": st.column_config.TextColumn("bp_code", help="Line of business code."),
+                    "UY": st.column_config.NumberColumn("UY", format="%d", help="Underwriting year."),
+                    "UQ": st.column_config.NumberColumn("UQ", format="%d", help="Underwriting quarter (1–4)."),
+                    "EPI": st.column_config.NumberColumn(
+                        "EPI", format="%.1f", min_value=0.0, step=1.0,
+                        help="Earned / planned premium, USD 000.",
+                    ),
+                    "LR (%)": st.column_config.NumberColumn(
+                        "LR (%)", format="%.2f", min_value=0.0, max_value=200.0, step=1.0,
+                        help="Loss ratio in percent (50.0 = 0.50).",
+                    ),
+                    "AcqR (%)": st.column_config.NumberColumn(
+                        "AcqR (%)", format="%.2f", min_value=0.0, max_value=100.0, step=1.0,
+                        help="Acquisition cost ratio in percent (20.0 = 0.20).",
+                    ),
+                },
             )
-        else:
-            subset = (
-                inputs[inputs["bp_code"].astype(str).isin(bp_codes)]
-                .reset_index(drop=True)
-            )
-            if subset.empty:
-                st.info(
-                    "Batch B has no assumption rows for the lines of business in "
-                    "the current filter."
-                )
-            else:
-                display = subset.rename(
-                    columns={"bp_code": "BP Code", "uy": "UY", "uq": "UQ"}
-                )[["BP Code", "UY", "UQ", "EPI", "LR", "AcqR"]]
-                editor_version = int(st.session_state.get("editor_version", 0))
-                sig = abs(hash("|".join(bp_codes)))
-                edited = st.data_editor(
-                    display,
-                    key=f"plan_editor_{qb}_{rb}_{editor_version}_{sig}",
-                    hide_index=True,
+            has_changes, blocking = _compare_editor(editor_df, edited_df)
+            btn_cols = st.columns([1.55, 1.0, 3.2])
+            with btn_cols[0]:
+                save_clicked = st.button(
+                    "Save & recalculate Batch B",
+                    type="primary",
+                    key=f"bp_save_b_{b_id}",
+                    disabled=not has_changes,
                     width="stretch",
-                    num_rows="fixed",
-                    disabled=["BP Code", "UY", "UQ"],
-                    column_config={
-                        "EPI": st.column_config.NumberColumn(
-                            "EPI",
-                            min_value=0.0,
-                            step=10.0,
-                            format="%.2f",
-                            help="Estimated Premium Income for the underwriting quarter.",
-                        ),
-                        "LR": st.column_config.NumberColumn(
-                            "LR",
-                            min_value=0.0,
-                            step=0.01,
-                            format="%.3f",
-                            help="Loss ratio as a decimal: 0.60 = 60%.",
-                        ),
-                        "AcqR": st.column_config.NumberColumn(
-                            "AcqR",
-                            min_value=0.0,
-                            step=0.01,
-                            format="%.3f",
-                            help="Acquisition cost ratio as a decimal: 0.20 = 20%.",
-                        ),
-                    },
                 )
-                changes, invalid = _diff_edits(subset, edited)
-
-                button_col, note_col = st.columns([1.05, 2.2])
-                with button_col:
-                    save_clicked = st.button(
-                        "Save changes & recalculate Batch B",
-                        type="primary",
-                        width="stretch",
-                        disabled=(not changes or bool(invalid)),
-                        key=f"plan_save_{editor_version}",
+            with btn_cols[1]:
+                reset_clicked = st.button(
+                    "Discard edits",
+                    key=f"bp_reset_b_{b_id}",
+                    disabled=not has_changes,
+                    width="stretch",
+                )
+            with btn_cols[2]:
+                if has_changes:
+                    st.caption("Unsaved edits — save to write them to Batch B and refresh all results.")
+                else:
+                    st.caption(
+                        f"{len(editor_df)} cohort row(s) loaded from Batch B's snapshot. "
+                        "Only EPI, LR (%) and AcqR (%) are editable."
                     )
-                with note_col:
-                    if invalid:
-                        st.error(" ".join(invalid))
-                    elif changes:
-                        st.caption(f"{len(changes)} pending change(s) to Batch B.")
-                    else:
-                        st.caption(
-                            "No changes pending. Edit an EPI, LR or AcqR cell to "
-                            "update the plan."
-                        )
-                if save_clicked:
+            if reset_clicked:
+                st.session_state.pop(editor_key, None)
+                st.rerun()
+            if save_clicked:
+                if blocking:
+                    st.error(blocking)
+                else:
+                    updates = pd.DataFrame(
+                        {
+                            "bp_code": edited_df["bp_code"].astype(str),
+                            "UY": edited_df["UY"].astype(int),
+                            "UQ": edited_df["UQ"].astype(int),
+                            "EPI": edited_df["EPI"].astype(float),
+                            "LR": edited_df["LR (%)"].astype(float) / 100.0,
+                            "AcqR": edited_df["AcqR (%)"].astype(float) / 100.0,
+                        }
+                    )
                     try:
-                        services.update_assumptions(qb, rb, changes)
-                        outcome = run_batch(qb, rb)
+                        summary = services.update_batch_assumptions(b_id, updates, trigger="Business Plan")
+                    except services.ServiceError as exc:
+                        st.error(str(exc))
                     except Exception as exc:
-                        st.error(f"Could not save the changes: {exc}")
+                        st.error("Could not save assumptions: " + db.sanitize_error(exc))
                     else:
-                        invalidate_data()
-                        if outcome.status == "SUCCESS":
-                            set_flash(
+                        # Keep the editor widget mounted after saving (its edited values now
+                        # match the freshly read snapshot); unmounting it would trigger an
+                        # extra frontend rerun that clears the flash message.
+                        if summary.ok:
+                            ui.set_flash(
                                 "success",
-                                f"Batch B ({labels.get(b_key, b_key)}) updated and "
-                                f"recalculated: {outcome.message}",
+                                f"Saved {len(updates)} cohort row(s) to '{b_name}' and recalculated — "
+                                f"{summary.lobs_processed} LOB(s) processed, {summary.n_rows_uy} UY rows, "
+                                f"{summary.n_rows_fy} FY rows. Pages 4 and 5 now reflect the update.",
                             )
-                            for warning in outcome.warnings:
-                                set_flash("warning", warning)
                         else:
-                            set_flash(
+                            ui.set_flash(
                                 "warning",
-                                "Assumptions were saved to Batch B, but the "
-                                f"recalculation failed: {outcome.message}",
+                                f"Saved assumptions to '{b_name}', but the recalculation did not produce "
+                                f"results: {summary.message}",
                             )
-                        st.session_state["editor_version"] = editor_version + 1
                         st.rerun()
 
-    # ---- Batch comparison ----------------------------------------------
-    st.markdown("#### Batch comparison — EPI, LR, AcqR")
-    sync_multi("plan_compare_metrics", ["EPI", "LR", "AcqR"])
-    if "plan_compare_metrics" not in st.session_state:
-        st.session_state["plan_compare_metrics"] = ["EPI", "LR", "AcqR"]
-    metrics = st.multiselect(
-        "Inputs to compare",
-        ["EPI", "LR", "AcqR"],
-        key="plan_compare_metrics",
-        placeholder="Select inputs",
+    # ------------------------------------------------------------------
+    # 2. Comparison: Batch A, Batch B, Delta (B - A)
+    # ------------------------------------------------------------------
+    st.write("")
+    ui.section_header(
+        "Assumption comparison — Batch A vs Batch B",
+        "Rows indexed by underwriting year (UY) and quarter (UQ); columns ordered "
+        "Batch A, Batch B, Delta (B−A) for EPI, LR and AcqR.",
     )
-    if a_key == b_key:
-        st.caption(
-            "Batch A and Batch B are currently the same; choose a different "
-            "batch in the sidebar to see movement."
-        )
-    if not metrics:
-        st.info("Select at least one input to compare.")
+    if mat_a.empty and mat_b.empty:
+        st.info("No assumptions to compare for the current batch and sidebar filter selection.")
         return
 
-    raw_a = filter_result(load_uy_result(qa, ra), filters)
-    raw_b = filter_result(load_uy_result(qb, rb), filters)
-    if raw_a.empty and raw_b.empty:
-        st.info(
-            "No calculated results match the current portfolio filters for "
-            "Batch A or Batch B. Run the calculation on Data Management."
-        )
-        return
-    if raw_a.empty:
-        st.caption(
-            f"Batch A ({labels.get(a_key, a_key)}) has no calculated results for "
-            "the current filters; its values are shown as zero."
-        )
-    if raw_b.empty:
-        st.caption(
-            f"Batch B ({labels.get(b_key, b_key)}) has no calculated results for "
-            "the current filters; its values are shown as zero."
-        )
+    same = a_id == b_id
+    epi_a, epi_b = float(mat_a["EPI"].sum()), float(mat_b["EPI"].sum())
+    lr_a, lr_b = _weighted(mat_a, "LR"), _weighted(mat_b, "LR")
+    acq_a, acq_b = _weighted(mat_a, "AcqR"), _weighted(mat_b, "AcqR")
 
-    agg_a = aggregate_uy_inputs(raw_a)
-    agg_b = aggregate_uy_inputs(raw_b)
-    table = build_uy_input_comparison(agg_a, agg_b, metrics)
-    fmt: dict[Any, str] = {}
-    for metric in metrics:
-        if metric == "EPI":
-            fmt[(metric, A_LABEL)] = "{:,.2f}"
-            fmt[(metric, B_LABEL)] = "{:,.2f}"
-            fmt[(metric, DELTA_LABEL)] = "{:+,.2f}"
-        else:
-            fmt[(metric, A_LABEL)] = "{:.2%}"
-            fmt[(metric, B_LABEL)] = "{:.2%}"
-            fmt[(metric, DELTA_LABEL)] = "{:+.2%}"
-    st.dataframe(style_table(table, fmt), width="stretch")
-    st.caption(
-        "UY effective LR and AcqR are EPI-weighted across underwriting quarters "
-        "and lines of business. Delta = Batch B − Batch A."
+    def _delta(value: float, money: bool, decimals: int = 1) -> tuple[str, bool]:
+        """Signed delta text plus a 'no change' flag for neutral styling."""
+        step = 0.5 * 10 ** (-decimals)
+        scaled = float(value) if money else float(value) * 100.0
+        if same or abs(scaled) < step:
+            return ("0.0" if money else "0.0 pp"), True
+        return (ui.fmt_money(value, signed=True) if money else ui.fmt_pp(value)), False
+
+    epi_delta, epi_zero = _delta(epi_b - epi_a, money=True)
+    lr_delta, lr_zero = _delta(lr_b - lr_a, money=False)
+    acq_delta, acq_zero = _delta(acq_b - acq_a, money=False)
+    ui.metric_row(
+        [
+            {
+                "label": f"Total EPI · {b_name}",
+                "value": ui.fmt_money(epi_b),
+                "delta": epi_delta,
+                "delta_color": "off" if epi_zero else "normal",
+                "delta_arrow": "off" if epi_zero else "auto",
+                "help": f"Batch B total EPI in USD 000; delta is {b_name} minus {a_name}.",
+            },
+            {
+                "label": f"EPI-weighted LR · {b_name}",
+                "value": ui.fmt_pct(lr_b),
+                "delta": lr_delta,
+                "delta_color": "off" if lr_zero else "inverse",
+                "delta_arrow": "off" if lr_zero else "auto",
+                "help": "Loss ratio weighted by EPI across the filtered cohorts; delta vs Batch A in percentage points.",
+            },
+            {
+                "label": f"EPI-weighted AcqR · {b_name}",
+                "value": ui.fmt_pct(acq_b),
+                "delta": acq_delta,
+                "delta_color": "off" if acq_zero else "inverse",
+                "delta_arrow": "off" if acq_zero else "auto",
+                "help": "Acquisition cost ratio weighted by EPI across the filtered cohorts; delta vs Batch A in percentage points.",
+            },
+        ]
+    )
+    st.dataframe(tables.build_assumption_comparison(mat_a, mat_b), width="stretch")
+    ui.unit_note(
+        "EPI in USD 000 · LR and AcqR in % · Delta (B−A) for LR and AcqR is in percentage points (pp). "
+        "Where several LOBs are selected, LR and AcqR are EPI-weighted at each UY/UQ."
     )
