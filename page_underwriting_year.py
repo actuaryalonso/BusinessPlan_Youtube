@@ -1,125 +1,119 @@
-"""Page 4 — Underwriting Year: UY-basis results and batch comparison."""
+"""Page 4 — Underwriting Year: Batch B UY-basis results and comparison by UY."""
 from __future__ import annotations
 
-import pandas as pd
 import streamlit as st
 
 import services
-import ui_common as ui
-import ui_tables as tables
+import ui_common
+import ui_tables
 
-_GRID_MEASURES = [
-    ("epi", "EPI"),
-    ("eac", "EAC"),
-    ("ul", "UL"),
-    ("uy_profit", "UY Profit"),
+UY_METRICS: list[tuple[str, str]] = [
+    ("EPI", "epi"),
+    ("EAC", "eac"),
+    ("UL", "ul"),
+    ("UY Profit", "uy_profit"),
 ]
-_GRID_LABELS = dict(_GRID_MEASURES)
 
 
-def _annual_for_uy(df: pd.DataFrame, uy: int) -> dict[str, float]:
-    sub = df[df["UY"] == uy] if df is not None and not df.empty else pd.DataFrame()
-    epi = float(sub["epi"].sum()) if not sub.empty else 0.0
-    profit = float(sub["uy_profit"].sum()) if not sub.empty else 0.0
-    return {
-        "epi": epi,
-        "eac": float(sub["eac"].sum()) if not sub.empty else 0.0,
-        "ul": float(sub["ul"].sum()) if not sub.empty else 0.0,
-        "uy_profit": profit,
-        "margin": profit / epi if epi else 0.0,
-    }
-
-
-def render(filters: dict[str, list[str]] | None = None) -> None:
-    ui.page_header("underwriting_year")
-    batches = services.get_batch_summary()
-    selected = ui.select_batches(batches, key_prefix="uy")
-    if selected is None:
-        return
-    batch_a, batch_b = selected
-    a_id, b_id = int(batch_a["batch_id"]), int(batch_b["batch_id"])
-    filters = filters or {}
-
-    df_a = ui.apply_filters(services.get_uy_result(a_id), filters)
-    df_b = ui.apply_filters(services.get_uy_result(b_id), filters)
-
-    # ------------------------------------------------------------------
-    # UY-basis results per batch
-    # ------------------------------------------------------------------
-    ui.section_header(
-        "UY-basis results",
-        "Ultimate view by underwriting year: EPI, EAC (UAC = EPI × AcqR), UL (= EPI × LR) "
-        "and UY Profit (= EPI − EAC − UL).",
+def render() -> None:
+    ui_common.page_header(
+        "Underwriting Year",
+        "UY-basis results (EPI, EAC, UL, UY Profit) for Batch B, and a Batch A vs Batch B "
+        "comparison for a selected underwriting year.",
     )
-    tabs = st.tabs(ui.batch_tab_labels(batch_a, batch_b))
-    for tab, batch, df, slot in zip(tabs, (batch_a, batch_b), (df_a, df_b), ("a", "b")):
-        with tab:
-            if df is None or df.empty:
-                st.info(
-                    "No UY results match this batch and the sidebar filters. Check the batch status on "
-                    "Batch Administration or widen the sidebar filters."
-                )
-                continue
-            epi = float(df["epi"].sum())
-            eac = float(df["eac"].sum())
-            ul = float(df["ul"].sum())
-            profit = float(df["uy_profit"].sum())
-            ui.metric_row(
-                [
-                    {"label": "EPI", "value": ui.fmt_money(epi)},
-                    {"label": "EAC (UAC)", "value": ui.fmt_money(eac),
-                     "help": "Ultimate acquisition cost = EPI × AcqR."},
-                    {"label": "UL", "value": ui.fmt_money(ul),
-                     "help": "Ultimate loss = EPI × LR."},
-                    {"label": "UY Profit", "value": ui.fmt_money(profit),
-                     "help": "EPI − EAC − UL."},
-                    {"label": "UY Profit Margin", "value": ui.fmt_pct(profit / epi if epi else 0.0)},
-                ]
+    ui_common.show_flash()
+
+    batches = services.list_batches()
+    if batches.empty:
+        st.info(
+            "No batches exist yet. Upload inputs on the Data Management page to create the first batch."
+        )
+        return
+
+    batch_a, batch_b = ui_common.select_batches(batches, key_prefix="uy")
+    ui_common.batch_status_notice(batch_a, batch_b)
+    filters = ui_common.current_filters()
+    st.caption(ui_common.filter_caption(filters))
+
+    raw_a = services.filter_by_dims(services.get_ads_uy([batch_a["batch_id"]]), filters)
+    raw_b = services.filter_by_dims(services.get_ads_uy([batch_b["batch_id"]]), filters)
+    agg_a = services.aggregate_uy_metrics(raw_a)
+    agg_b = services.aggregate_uy_metrics(raw_b)
+
+    # ------------------------------------------------------------------
+    # 1. UY-basis results for Batch B (metrics as rows, UY as columns)
+    # ------------------------------------------------------------------
+    with st.container(border=True):
+        st.subheader("1 · UY-basis results — Batch B")
+        st.markdown(f"**Batch B** = {batch_b['batch_name']}")
+        st.caption(
+            "Columns are underwriting years. EAC = EPI × AcqR (ultimate acquisition cost, also "
+            "referred to as UAC). UL = EPI × LR. UY Profit = EPI − UL − EAC."
+        )
+        if agg_b.empty:
+            st.info(
+                "No UY-basis results are available for Batch B with the current filters. "
+                "Run calculation on the Data Management page or widen the sidebar filters."
             )
-            st.write("")
-            st.dataframe(tables.build_uy_annual_table(df), hide_index=True, width="stretch")
-            ui.unit_note("Rows indexed by underwriting year (UY) in USD 000. Total row sums all filtered cohorts.")
-            with st.expander("Quarterly grid — UQ rows, UY across columns (UY column index)"):
-                measure = st.selectbox(
-                    "Measure",
-                    options=[key for key, _ in _GRID_MEASURES],
-                    format_func=lambda key: _GRID_LABELS.get(key, key),
-                    key=f"uy_grid_measure_{slot}_{int(batch['batch_id'])}",
-                )
-                st.dataframe(tables.build_uy_grid(df, measure), width="stretch")
-                st.caption(
-                    "USD 000. Rows are underwriting quarters (UQ); columns are underwriting years (UY). "
-                    "Totals are shown on the right and bottom."
-                )
+        else:
+            table, periods = ui_tables.pivot_results_table(
+                agg_b, "uy", UY_METRICS, index_label="Metric"
+            )
+            ui_tables.render_styled_table(
+                table, ui_tables.period_formatters(periods), label_col="Metric"
+            )
 
     # ------------------------------------------------------------------
-    # Batch comparison for a selected UY
+    # 2. Batch comparison for a selected UY
     # ------------------------------------------------------------------
-    st.write("")
-    ui.section_header(
-        "Batch comparison — selected underwriting year",
-        "Annual UY totals for the chosen underwriting year. Columns ordered Batch A, Batch B, Delta (B−A).",
-    )
-    years_available = sorted(
-        {int(v) for v in df_a["UY"].tolist()} | {int(v) for v in df_b["UY"].tolist()}
-    ) if (not df_a.empty or not df_b.empty) else []
-    if not years_available:
-        st.info("No UY results are available for the current filters, so there is nothing to compare.")
-        return
-    if st.session_state.get("uy_compare_year") not in years_available:
-        st.session_state["uy_compare_year"] = years_available[0]
-    selected_uy = st.selectbox("Underwriting year (UY)", options=years_available, key="uy_compare_year")
+    with st.container(border=True):
+        st.subheader("2 · Batch comparison for a selected UY")
+        st.markdown(
+            f"**Batch A** = {batch_a['batch_name']} &nbsp;·&nbsp; "
+            f"**Batch B** = {batch_b['batch_name']} &nbsp;·&nbsp; "
+            "**Delta** = Batch B − Batch A",
+            unsafe_allow_html=True,
+        )
+        uy_options: list[int] = []
+        if not agg_a.empty:
+            uy_options.extend(int(v) for v in agg_a["uy"].tolist())
+        if not agg_b.empty:
+            uy_options.extend(int(v) for v in agg_b["uy"].tolist())
+        uy_options = sorted(set(uy_options))
 
-    value_a = _annual_for_uy(df_a, int(selected_uy))
-    value_b = _annual_for_uy(df_b, int(selected_uy))
-    rows = [
-        ("EPI", value_a["epi"], value_b["epi"], "money"),
-        ("EAC", value_a["eac"], value_b["eac"], "money"),
-        ("UL", value_a["ul"], value_b["ul"], "money"),
-        ("UY Profit", value_a["uy_profit"], value_b["uy_profit"], "money"),
-        ("UY Profit Margin", value_a["margin"], value_b["margin"], "pct"),
-    ]
-    st.dataframe(tables.build_measure_comparison(rows), hide_index=True, width="stretch")
-    ui.unit_note(
-        f"USD 000 · UY Profit Margin = UY Profit ÷ EPI (delta in percentage points) · Selected UY: {int(selected_uy)}."
-    )
+        if not uy_options:
+            st.info("No UY results are available for either batch with the current filters.")
+            return
+
+        if st.session_state.get("uy_selected") not in uy_options:
+            st.session_state["uy_selected"] = uy_options[0]
+        selected_uy = st.selectbox(
+            "Underwriting Year",
+            options=uy_options,
+            key="uy_selected",
+            format_func=lambda v: str(int(v)),
+        )
+
+        row_a = agg_a[agg_a["uy"] == selected_uy].iloc[0] if not agg_a.empty and (agg_a["uy"] == selected_uy).any() else None
+        row_b = agg_b[agg_b["uy"] == selected_uy].iloc[0] if not agg_b.empty and (agg_b["uy"] == selected_uy).any() else None
+
+        values_a = ui_tables.ensure_zero_values(UY_METRICS, row_a)
+        values_b = ui_tables.ensure_zero_values(UY_METRICS, row_b)
+        table = ui_tables.comparison_table(UY_METRICS, values_a, values_b, label_col="Metric")
+        ui_tables.render_styled_table(
+            table,
+            {
+                "Batch A": ui_tables.fmt_money,
+                "Batch B": ui_tables.fmt_money,
+                "Delta (B−A)": ui_tables.fmt_money,
+            },
+            label_col="Metric",
+        )
+
+        notes = []
+        if row_a is None:
+            notes.append(f"{batch_a['batch_name']} has no results for UY {selected_uy}")
+        if row_b is None:
+            notes.append(f"{batch_b['batch_name']} has no results for UY {selected_uy}")
+        if notes:
+            st.caption("Note: " + "; ".join(notes) + "; missing values are treated as zero.")

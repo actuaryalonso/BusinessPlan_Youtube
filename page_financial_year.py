@@ -1,168 +1,220 @@
-"""Page 5 — Financial Year: FY-basis results, batch comparison and UY source."""
+"""Page 5 — Financial Year: Batch B FY-basis results, comparison by FY and UY source analysis."""
 from __future__ import annotations
 
 import pandas as pd
 import streamlit as st
 
 import services
-import ui_common as ui
-import ui_tables as tables
+import ui_common
+import ui_tables
 
-_COMPACT_MEASURES = [("gep", "GEP"), ("fy_profit", "FY Profit")]
-_FULL_MEASURES = [("gep", "GEP"), ("gil", "GIL"), ("gec", "GEC"), ("fy_profit", "FY Profit")]
-
-
-def _annual_for_fy(df: pd.DataFrame, fy_year: int) -> dict[str, float]:
-    sub = df[df["fy_year"] == fy_year] if df is not None and not df.empty else pd.DataFrame()
-    gep = float(sub["gep"].sum()) if not sub.empty else 0.0
-    profit = float(sub["fy_profit"].sum()) if not sub.empty else 0.0
-    return {
-        "gep": gep,
-        "gec": float(sub["gec"].sum()) if not sub.empty else 0.0,
-        "gil": float(sub["gil"].sum()) if not sub.empty else 0.0,
-        "fy_profit": profit,
-        "margin": profit / gep if gep else 0.0,
-    }
+FY_METRICS: list[tuple[str, str]] = [
+    ("GEP", "gep"),
+    ("GEC", "gec"),
+    ("GIL", "gil"),
+    ("FY Profit", "fy_profit"),
+]
+VALUE_COLS = ["gep", "gec", "gil", "fy_profit"]
 
 
-def render(filters: dict[str, list[str]] | None = None) -> None:
-    ui.page_header("financial_year")
-    batches = services.get_batch_summary()
-    selected = ui.select_batches(batches, key_prefix="fy")
-    if selected is None:
-        return
-    batch_a, batch_b = selected
-    a_id, b_id = int(batch_a["batch_id"]), int(batch_b["batch_id"])
-    filters = filters or {}
+def _source_by_uy_table(src_a: pd.DataFrame, src_b: pd.DataFrame) -> pd.DataFrame:
+    """FY contribution by source UY: rows = UY, grouped columns = metric x A/B/Δ."""
+    merged = pd.merge(src_a, src_b, on="uy", how="outer", suffixes=("_a", "_b"))
+    if merged.empty:
+        return merged
+    merged = merged.sort_values("uy").reset_index(drop=True)
+    for col in VALUE_COLS:
+        merged[f"{col}_a"] = merged[f"{col}_a"].fillna(0.0)
+        merged[f"{col}_b"] = merged[f"{col}_b"].fillna(0.0)
 
-    df_a = ui.apply_filters(services.get_fy_result(a_id), filters)
-    df_b = ui.apply_filters(services.get_fy_result(b_id), filters)
-    fq_a = ui.apply_filters(services.get_fy_quarterly(a_id), filters)
-    fq_b = ui.apply_filters(services.get_fy_quarterly(b_id), filters)
-    src_a = ui.apply_filters(services.get_fy_by_source(a_id), filters)
-    src_b = ui.apply_filters(services.get_fy_by_source(b_id), filters)
-
-    # ------------------------------------------------------------------
-    # FY-basis results per batch
-    # ------------------------------------------------------------------
-    ui.section_header(
-        "FY-basis results",
-        "Earned view by calendar financial year: GEP, GEC (= GEP × AcqR), GIL (= GEP × LR) "
-        "and FY Profit (= GEP − GEC − GIL).",
+    columns = pd.MultiIndex.from_product(
+        [[label for label, _ in FY_METRICS], ["A", "B", "Δ"]]
     )
-    tabs = st.tabs(ui.batch_tab_labels(batch_a, batch_b))
-    for tab, batch, df, dfq, slot in zip(tabs, (batch_a, batch_b), (df_a, df_b), (fq_a, fq_b), ("a", "b")):
-        with tab:
-            if df is None or df.empty:
-                st.info(
-                    "No FY results match this batch and the sidebar filters. Check the batch status on "
-                    "Batch Administration or widen the sidebar filters."
-                )
-                continue
-            gep = float(df["gep"].sum())
-            gec = float(df["gec"].sum())
-            gil = float(df["gil"].sum())
-            profit = float(df["fy_profit"].sum())
-            ui.metric_row(
-                [
-                    {"label": "GEP", "value": ui.fmt_money(gep),
-                     "help": "Gross earned premium = EPI × Earned Pattern, by calendar quarter."},
-                    {"label": "GEC", "value": ui.fmt_money(gec),
-                     "help": "Gross earned commission / acquisition cost = GEP × AcqR."},
-                    {"label": "GIL", "value": ui.fmt_money(gil),
-                     "help": "Gross incurred loss = GEP × LR."},
-                    {"label": "FY Profit", "value": ui.fmt_money(profit),
-                     "help": "GEP − GEC − GIL."},
-                    {"label": "FY Profit Margin", "value": ui.fmt_pct(profit / gep if gep else 0.0)},
-                ]
-            )
-            st.write("")
-            st.dataframe(tables.build_fy_table(df), hide_index=True, width="stretch")
-            ui.unit_note(
-                "Rows are measures; columns are financial years (FY column index) in USD 000, including full "
-                "run-off of the Earned Pattern. Total column sums the filtered financial years."
-            )
-            with st.expander("Quarterly FY detail"):
-                st.dataframe(tables.build_fy_quarterly_table(dfq), hide_index=True, width="stretch")
-                st.caption("Calendar-quarter earned results in USD 000, aggregated across the filtered LOBs.")
+    rows = []
+    for rec in merged.itertuples(index=False):
+        row = []
+        for _, col in FY_METRICS:
+            a = float(getattr(rec, f"{col}_a"))
+            b = float(getattr(rec, f"{col}_b"))
+            row.extend([a, b, b - a])
+        rows.append(row)
+    index = pd.Index(merged["uy"].astype(int).tolist(), name="UY")
+    return pd.DataFrame(rows, index=index, columns=columns)
 
-    # ------------------------------------------------------------------
-    # Batch comparison for a selected FY
-    # ------------------------------------------------------------------
-    st.write("")
-    ui.section_header(
-        "Batch comparison — selected financial year",
-        "Annual FY totals for the chosen financial year. Columns ordered Batch A, Batch B, Delta (B−A).",
-    )
-    years_available = sorted(
-        {int(v) for v in df_a["fy_year"].tolist()} | {int(v) for v in df_b["fy_year"].tolist()}
-    ) if (not df_a.empty or not df_b.empty) else []
-    if not years_available:
-        st.info("No FY results are available for the current filters, so there is nothing to compare.")
-        return
-    if st.session_state.get("fy_compare_year") not in years_available:
-        st.session_state["fy_compare_year"] = years_available[0]
-    selected_fy = int(
-        st.selectbox("Financial year (FY)", options=years_available, key="fy_compare_year")
-    )
 
-    value_a = _annual_for_fy(df_a, selected_fy)
-    value_b = _annual_for_fy(df_b, selected_fy)
-    rows = [
-        ("GEP", value_a["gep"], value_b["gep"], "money"),
-        ("GEC", value_a["gec"], value_b["gec"], "money"),
-        ("GIL", value_a["gil"], value_b["gil"], "money"),
-        ("FY Profit", value_a["fy_profit"], value_b["fy_profit"], "money"),
-        ("FY Profit Margin", value_a["margin"], value_b["margin"], "pct"),
-    ]
-    st.dataframe(tables.build_measure_comparison(rows), hide_index=True, width="stretch")
-    ui.unit_note(f"USD 000 · FY Profit Margin = FY Profit ÷ GEP (delta in percentage points) · Selected FY: {selected_fy}.")
+def render() -> None:
+    ui_common.page_header(
+        "Financial Year",
+        "FY-basis results (GEP, GEC, GIL, FY Profit) for Batch B, a Batch A vs Batch B "
+        "comparison for a selected financial year, and the source of FY profit by underwriting year.",
+    )
+    ui_common.show_flash()
 
-    # ------------------------------------------------------------------
-    # UY filter: source of FY profit by underwriting year
-    # ------------------------------------------------------------------
-    st.write("")
-    ui.section_header(
-        "Source of FY profit by underwriting year",
-        f"FY {selected_fy}: which originating underwriting years (UY) generate the earned result. "
-        "Each UY/UQ cohort earns into this financial year through the Earned Pattern.",
-    )
-    if src_a is not None and not src_a.empty:
-        uy_from_a = {int(v) for v in src_a.loc[src_a["fy_year"] == selected_fy, "UY"].tolist()}
-    else:
-        uy_from_a = set()
-    if src_b is not None and not src_b.empty:
-        uy_from_b = {int(v) for v in src_b.loc[src_b["fy_year"] == selected_fy, "UY"].tolist()}
-    else:
-        uy_from_b = set()
-    uy_options = sorted(uy_from_a | uy_from_b)
-    if not uy_options:
-        st.info("No underwriting-year sources feed this financial year for the current filters.")
-        return
-    if "fy_source_uy_filter" in st.session_state:
-        st.session_state["fy_source_uy_filter"] = [
-            int(v) for v in st.session_state["fy_source_uy_filter"] if int(v) in uy_options
-        ]
-    uy_filter = st.multiselect(
-        "UY filter — source underwriting years",
-        options=uy_options,
-        key="fy_source_uy_filter",
-        placeholder="All underwriting years",
-        help="Leave empty to include every UY. This filter affects only the source tables in this section.",
-    )
-    selected_uys = [int(v) for v in uy_filter]
-
-    st.dataframe(
-        tables.build_fy_source_table(src_a, src_b, selected_fy, selected_uys, _COMPACT_MEASURES),
-        width="stretch",
-    )
-    ui.unit_note(
-        f"Rows = originating UY (plus Total); column groups = GEP and FY Profit × "
-        f"Batch A, Batch B, Delta (B−A) in USD 000 · FY {selected_fy}."
-    )
-    with st.expander("Full breakdown by UY — GEP, GEC, GIL and FY Profit"):
-        st.dataframe(
-            tables.build_fy_source_table(src_a, src_b, selected_fy, selected_uys, _FULL_MEASURES),
-            width="stretch",
+    batches = services.list_batches()
+    if batches.empty:
+        st.info(
+            "No batches exist yet. Upload inputs on the Data Management page to create the first batch."
         )
-        st.caption("Same UY rows and UY filter as the compact table, with GEC and GIL added.")
+        return
+
+    batch_a, batch_b = ui_common.select_batches(batches, key_prefix="fy")
+    ui_common.batch_status_notice(batch_a, batch_b)
+    filters = ui_common.current_filters()
+    st.caption(ui_common.filter_caption(filters))
+
+    batch_ids = [batch_a["batch_id"], batch_b["batch_id"]]
+
+    summary_all = services.filter_by_dims(services.get_ads_fy_summary(batch_ids), filters)
+    summary_a = summary_all[summary_all["batch_id"] == batch_a["batch_id"]]
+    summary_b = summary_all[summary_all["batch_id"] == batch_b["batch_id"]]
+    fy_a = services.aggregate_fy_metrics(summary_a)
+    fy_b = services.aggregate_fy_metrics(summary_b)
+
+    byuy_all = services.filter_by_dims(services.get_ads_fy_by_uy(batch_ids), filters)
+    byuy_a = byuy_all[byuy_all["batch_id"] == batch_a["batch_id"]]
+    byuy_b = byuy_all[byuy_all["batch_id"] == batch_b["batch_id"]]
+
+    # ------------------------------------------------------------------
+    # 1. FY-basis results for Batch B (metrics as rows, FY as columns)
+    # ------------------------------------------------------------------
+    with st.container(border=True):
+        st.subheader("1 · FY-basis results — Batch B")
+        st.markdown(f"**Batch B** = {batch_b['batch_name']}")
+        st.caption(
+            "Columns are financial years. GEP = EPI × Earned Pattern; GIL = GEP × LR; "
+            "GEC = GEP × AcqR; FY Profit = GEP − GIL − GEC. Earned Pattern DQ 1 is the "
+            "underwriting quarter: FY = UY + floor((UQ − 1 + DQ − 1) / 4)."
+        )
+        if fy_b.empty:
+            st.info(
+                "No FY-basis results are available for Batch B with the current filters. "
+                "Run calculation on the Data Management page or widen the sidebar filters."
+            )
+        else:
+            table, periods = ui_tables.pivot_results_table(
+                fy_b, "fy", FY_METRICS, index_label="Metric"
+            )
+            ui_tables.render_styled_table(
+                table, ui_tables.period_formatters(periods), label_col="Metric"
+            )
+
+    # ------------------------------------------------------------------
+    # 2. Batch comparison for selected FY + UY filter / source analysis
+    # ------------------------------------------------------------------
+    with st.container(border=True):
+        st.subheader("2 · Batch comparison for a selected FY")
+        st.markdown(
+            f"**Batch A** = {batch_a['batch_name']} &nbsp;·&nbsp; "
+            f"**Batch B** = {batch_b['batch_name']} &nbsp;·&nbsp; "
+            "**Delta** = Batch B − Batch A",
+            unsafe_allow_html=True,
+        )
+
+        fy_options: list[int] = []
+        if not fy_a.empty:
+            fy_options.extend(int(v) for v in fy_a["fy"].tolist())
+        if not fy_b.empty:
+            fy_options.extend(int(v) for v in fy_b["fy"].tolist())
+        fy_options = sorted(set(fy_options))
+
+        if not fy_options:
+            st.info("No FY results are available for either batch with the current filters.")
+            return
+
+        if st.session_state.get("fy_selected") not in fy_options:
+            st.session_state["fy_selected"] = fy_options[0]
+
+        col_fy, col_uy = st.columns([1, 2.4])
+        with col_fy:
+            selected_fy = st.selectbox(
+                "Financial Year",
+                options=fy_options,
+                key="fy_selected",
+                format_func=lambda v: str(int(v)),
+            )
+
+        # UY source filter: only UYs that contribute to the selected FY.
+        fy_rows_a = byuy_a[byuy_a["fy"] == selected_fy]
+        fy_rows_b = byuy_b[byuy_b["fy"] == selected_fy]
+        source_uy_options = sorted(
+            {int(v) for v in fy_rows_a["uy"].tolist()}
+            | {int(v) for v in fy_rows_b["uy"].tolist()}
+        )
+        uy_filter_key = f"fy_uy_filter_{selected_fy}"
+        current_selection = st.session_state.get(uy_filter_key)
+        if current_selection:
+            valid = [int(u) for u in current_selection if int(u) in source_uy_options]
+            if valid != current_selection:
+                st.session_state[uy_filter_key] = valid
+
+        with col_uy:
+            selected_uys = st.multiselect(
+                "UY filter — source underwriting years (empty = All UYs)",
+                options=source_uy_options,
+                key=uy_filter_key,
+                placeholder="All UYs",
+                format_func=lambda v: str(int(v)),
+            )
+
+        if selected_uys:
+            keep = {int(u) for u in selected_uys}
+            comp_a = fy_rows_a[fy_rows_a["uy"].isin(keep)]
+            comp_b = fy_rows_b[fy_rows_b["uy"].isin(keep)]
+            st.caption(
+                f"FY {selected_fy} comparison restricted to source UY(s): "
+                + ", ".join(str(u) for u in sorted(keep))
+                + "."
+            )
+        else:
+            comp_a, comp_b = fy_rows_a, fy_rows_b
+            st.caption(f"FY {selected_fy} comparison includes all source underwriting years.")
+
+        src_a = services.aggregate_fy_by_uy(comp_a)
+        src_b = services.aggregate_fy_by_uy(comp_b)
+
+        if src_a.empty and src_b.empty:
+            st.info(
+                f"No results are available for FY {selected_fy} with the current filters."
+            )
+            return
+
+        values_a = {
+            col: float(src_a[col].sum()) if not src_a.empty else 0.0
+            for _, col in FY_METRICS
+        }
+        values_b = {
+            col: float(src_b[col].sum()) if not src_b.empty else 0.0
+            for _, col in FY_METRICS
+        }
+        comp_table = ui_tables.comparison_table(
+            FY_METRICS, values_a, values_b, label_col="Metric"
+        )
+        st.markdown(f"**Batch comparison — FY {selected_fy}**")
+        ui_tables.render_styled_table(
+            comp_table,
+            {
+                "Batch A": ui_tables.fmt_money,
+                "Batch B": ui_tables.fmt_money,
+                "Delta (B−A)": ui_tables.fmt_money,
+            },
+            label_col="Metric",
+        )
+
+        notes = []
+        if src_a.empty:
+            notes.append(f"{batch_a['batch_name']} has no results for the selected FY / UY(s)")
+        if src_b.empty:
+            notes.append(f"{batch_b['batch_name']} has no results for the selected FY / UY(s)")
+        if notes:
+            st.caption("Note: " + "; ".join(notes) + "; missing values are treated as zero.")
+
+        st.divider()
+        st.markdown(f"**Source of FY profit by UY — FY {selected_fy}**")
+        st.caption(
+            "Each row shows an underwriting year's contribution to the selected financial year "
+            "(premium earned in that FY and its loss and acquisition cost). "
+            "A = Batch A, B = Batch B, Δ = Batch B − Batch A. Use the UY filter above to "
+            "isolate specific source years."
+        )
+        source_table = _source_by_uy_table(src_a, src_b)
+        ui_tables.render_multiindex_table(source_table)

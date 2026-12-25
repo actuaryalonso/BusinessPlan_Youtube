@@ -1,429 +1,353 @@
-# Technical Design — Reinsurance Business Plan Demo
+# Technical Design — Reinsurance Business Plan Model
 
-**Stack:** MySQL 8 (database) · Python (calculation engine) · Streamlit (front end)
+## 1. Purpose and scope
 
-This document describes the architecture, database design, calculation logic, workflows and front-end behaviour of the demo. The previous implementation was discarded and this version is a clean rebuild; `Design/711 Re Business Plan Demo.xlsx` is kept only as reference material for the input shape and formulas.
+A demo reinsurer business-plan model with three tiers:
+
+| Tier | Technology | Role |
+|---|---|---|
+| Database | MySQL (`demo_youtube`) | ODS inputs, DWD results, ADS views |
+| Calculation engine | Python | Calculates UY and FY results per LOB and batch |
+| Front end | Streamlit | Batch administration, assumption updates, uploads, reporting |
+
+Batches are compared as **Batch A (old)** and **Batch B (new)** on the Business Plan, Underwriting Year and Financial Year pages.
+
+Out of scope (per requirements): retro recoveries, ULAE, discounting, risk margin, written premium, claim payments and the Written / Payment patterns. The Written and Payment patterns may remain in `ods_pattern`; the engine ignores them.
 
 ---
 
-## 1. Architecture
+## 2. Architecture
 
 ```
- Excel template / upload
-        │  validate (excel_io.py)
-        ▼
-┌──────────────────────────────────────────────┐
-│ ODS — raw inputs (MySQL)                     │
-│   ods_lob · ods_data_nb · ods_pattern       │
-└───────────────────────┬──────────────────────┘
-                        │ snapshot copy on batch creation
-                        ▼
-┌──────────────────────────────────────────────┐
-│ DWD — batch snapshots + results (MySQL)      │
-│   dwd_batch · dwd_batch_lob · dwd_batch_nb   │
-│   dwd_batch_pattern · dwd_uy_result          │
-│   dwd_fy_result · dwd_run_log · dwd_meta     │
-└───────────────────────┬──────────────────────┘
-                        │ main.py → LOB class per line of business
-                        │ (writes dwd_uy_result / dwd_fy_result)
-                        ▼
-┌──────────────────────────────────────────────┐
-│ ADS — SQL views on DWD (MySQL)               │
-│   ads_batch_summary · ads_lob_dimension      │
-│   ads_assumption_detail · ads_uy_result      │
-│   ads_fy_result · ads_fy_quarterly           │
-│   ads_fy_by_source · ads_run_log             │
-└───────────────────────┬──────────────────────┘
-                        │ cached pandas reads (30 s TTL, cleared on writes)
-                        ▼
-┌──────────────────────────────────────────────┐
-│ Streamlit front end                          │
-│   app.py (shell) + page_*.py (five pages)    │
-│   ui_common.py (layout, filters, format)     │
-│   ui_tables.py (tables + Stylers)            │
-└──────────────────────────────────────────────┘
+   ODS (MySQL inputs)                Python engine                 DWD (MySQL outputs)
+ ┌──────────────────────┐         ┌────────────────────┐        ┌──────────────────────┐
+ │ ods_batch            │         │ lob.py  (LOB class)│        │ dwd_uy_result        │
+ │ ods_lob              │ ──────► │   UY basis         │ ─────► │ dwd_fy_result        │
+ │ ods_data_nb          │         │   FY basis         │        │ dwd_run_log          │
+ │ ods_pattern          │         │ main.py (per LOB,  │        └──────────┬───────────┘
+ └──────────▲───────────┘         │  per batch, log)   │                   │
+            │                     └────────────────────┘                   ▼
+            │                                              ADS views (MySQL, read by UI)
+            │                                             ┌──────────────────────────┐
+            │                                             │ ads_lob_dim              │
+            │                                             │ ads_batch_summary        │
+            │                                             │ ads_uy_result            │
+            │                                             │ ads_fy_summary           │
+            │                                             │ ads_fy_result            │
+            │                                             └────────────┬─────────────┘
+            │                                                          │
+            │                     ┌────────────────────┐               │
+            └─────────────────────│ Streamlit (app.py) │◄──────────────┘
+              ODS edits / uploads │ 5 pages + sidebar  │
+                                  └────────────────────┘
 ```
 
-Design principles:
+- **ODS (`ods_`)** — raw inputs and batch master. Existing tables (`ods_lob`, `ods_data_nb`, `ods_pattern`) are used as-is; `ods_batch` is added to give each `(valuation_quarter, valuation_round)` pair a surrogate `batch_id`.
+- **Engine** — pure Python calculations (`lob.py`) orchestrated by `main.py`. It reads ODS, writes DWD and logs every run in `dwd_run_log`.
+- **DWD (`dwd_`)** — persisted outputs at calculation grain: UY results at `(UY, UQ)`, FY results at `(UY, UQ, DQ)`, plus the run log.
+- **ADS (`ads_`)** — SQL views that aggregate DWD to the grains the front end needs, join LOB attributes for the sidebar filters and derive batch status.
+- **Streamlit** — reads analytics from ADS views, edits ODS on the Business Plan page, and uploads inputs through the Data Management page. All writes go through `services.py`.
 
-- **ODS is never edited by the model.** Assumption edits and calculations work on per-batch snapshots in DWD, so "old vs new" comparisons are reproducible and an ODS upload cannot silently change an existing batch.
-- **The front end reads only ADS views** for results and metadata (the Data Management page also reads the raw ODS tables to export/upload templates).
-- **All writes go through `services.py`**, which keeps snapshots, results, batch status and the run log consistent and invalidates the read cache.
-- **The calculation engine is pure Python + pandas** (`lob.py`, orchestration in `main.py`) and can run without Streamlit or Streamlit's database layer via the CLI.
+---
 
-### 1.1 File map
+## 3. Repository layout
 
 | File | Responsibility |
 |---|---|
-| `config.py` | Loads `.env`; DB settings; model conventions (bounds, pattern names, tolerances); page metadata; labels; run types; cache TTL. |
-| `db.py` | SQLAlchemy engine (PyMySQL); idempotent schema creation from `sql/schema.sql`; all reads/writes for ODS, DWD and ADS; secret redaction in errors. |
-| `lob.py` | `LOB` class: validation and calculation steps for one line of business. |
-| `main.py` | Engine entry point: `calculate_snapshot` loops over LOBs, instantiates one `LOB` each; `run_batch_calculation` persists results and writes a run-log row; CLI (`python main.py`). |
-| `services.py` | Cached ADS reads; seeding; create/delete batch; assumption update + recalculate; run calculation; ODS load + run log. |
-| `excel_io.py` | Blank template, current-ODS export, upload parser and validation rules. No database writes. |
-| `ui_common.py` | CSS theme, sidebar navigation + global filters, batch selectors, page headers, formatting, flash messages, metric tiles. |
-| `ui_tables.py` | Display-ready tables: assumption comparison, UY/FY result tables, grids, comparisons, source-of-FY tables, batch summary, run log, Stylers. |
-| `app.py` | Streamlit shell: page config, bootstrap (schema + seed), sidebar, flash, page dispatch, friendly error handling. |
-| `page_batch_admin.py` | Page 1 — Batch Administration. |
-| `page_business_plan.py` | Page 2 — Business Plan. |
-| `page_data_management.py` | Page 3 — Data Management. |
-| `page_underwriting_year.py` | Page 4 — Underwriting Year. |
-| `page_financial_year.py` | Page 5 — Financial Year. |
-| `sql/schema.sql` | Canonical DDL for ODS, DWD tables and ADS views. |
-| `tests/` | Pure unit tests for engine and Excel validation (no DB required). |
-| `.streamlit/config.toml` | Theme colours, font, minimal toolbar. |
-| `.env` / `.env.example` | MySQL connection (`.env` is git-ignored). |
+| `config.py` | Loads `.env`; constants (assumption types, pattern names, quarter validation, helpers) |
+| `db.py` | SQLAlchemy engine (PyMySQL), `read_sql`, idempotent `init_schema()` from `sql/schema.sql` |
+| `sql/schema.sql` | DDL: `ods_batch`, DWD tables, ODS auto-increment migration, batch seeding, ADS views |
+| `lob.py` | `LOB` class and `LOBResult`: input validation, `calc_uy_basis()`, `calc_fy_basis()`, `run()` |
+| `main.py` | Engine entry point: fetches batch inputs, loops over each LOB, writes DWD, logs runs; CLI |
+| `services.py` | Data-access/service layer for batch admin, assumptions, uploads, ADS reads and aggregations |
+| `excel_io.py` | Builds the Excel template; validates uploaded workbooks into a `ParsedUpload` |
+| `ui_common.py` | Page header/CSS, sidebar filters, batch selectors, flash messages, formatting helpers |
+| `ui_tables.py` | Money/rate/percentage-point formatting, styled and MultiIndex table renderers |
+| `app.py` | Streamlit shell: `st.navigation` for the five pages and global sidebar filters |
+| `page_batch_admin.py` | Page 1 — Batch Administration |
+| `page_business_plan.py` | Page 2 — Business Plan |
+| `page_data_management.py` | Page 3 — Data Management |
+| `page_underwriting_year.py` | Page 4 — Underwriting Year |
+| `page_financial_year.py` | Page 5 — Financial Year |
+| `.streamlit/config.toml` | Theme and server settings |
+| `.env` / `.env.example` | MySQL credentials (`.env` is git-ignored) |
+| `requirements.txt` | Python dependencies |
 
 ---
 
-## 2. Database design
+## 4. Configuration and database
 
-Database: `demo_youtube` (configured via `.env`). Naming convention: `ods_` raw inputs, `dwd_` batch data/results, `ads_` views for the front end.
+`.env` holds `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`. `config.db_settings()` raises a clear error if any key is missing; the password is never logged or returned by the UI. `.gitignore` excludes `.env` and `.streamlit/secrets.toml`.
 
-### 2.1 ODS — raw inputs
+Schema application is idempotent (`python main.py --init-db`, `python db.py`, or automatically once per Streamlit process via `db.init_schema()`):
 
-| Table | Columns (besides `id`) | Notes |
-|---|---|---|
-| `ods_lob` | `bp_code`, `region`, `lob`, `type`, `nature` | LOB master (16 rows in the demo). `bp_code` is the join key. |
-| `ods_data_nb` | `valuation_quarter`, `valuation_round`, `bp_code`, `assumption_type`, `UY`, `UQ`, `in_value` | New-business assumptions. `assumption_type` ∈ {`EPI`, `LR`, `AcqR`}. EPI in USD 000; LR and AcqR are decimals. 60 rows for ABAA (2027–2031 × Q1–Q4 × 3 measures). |
-| `ods_pattern` | `valuation_quarter`, `valuation_round`, `bp_code`, `assumption_type`, `ri_basis`, `DQ`, `in_value` | Development patterns. `assumption_type` ∈ {`Written Pattern`, `Earned Pattern`, `Payment Pattern`}; `ri_basis` = `ALL`; 50 rows for ABAA (DQ 1–23). |
+1. `CREATE TABLE IF NOT EXISTS` for `ods_batch`, `dwd_uy_result`, `dwd_fy_result`, `dwd_run_log`.
+2. `ALTER TABLE ... MODIFY COLUMN id INT NOT NULL AUTO_INCREMENT` on the three existing ODS tables (safe to repeat; the original tables had plain `INT` primary keys).
+3. `INSERT IGNORE` into `ods_batch` from distinct `(valuation_quarter, valuation_round)` pairs in `ods_data_nb` / `ods_pattern`, seeding the existing batch `2026Q4 R1`.
+4. `CREATE OR REPLACE VIEW` for the five ADS views.
 
-`replace_ods` regenerates surrogate `id` values sequentially (1..n) on each upload; the upload format does not require `id`.
+### 4.1 ODS tables
 
-### 2.2 DWD — batches, snapshots, results, run log
-
-**Batch = an independent snapshot of inputs + its own calculated results.** Creating a batch copies the three input datasets into `dwd_batch_lob`, `dwd_batch_nb` and `dwd_batch_pattern`. Editing Batch B on Page 2 changes only that batch's `dwd_batch_nb` rows. Deleting a batch cascades to its snapshots and results; run-log rows are intentionally kept as history.
-
-| Table | Key / columns | Purpose |
-|---|---|---|
-| `dwd_meta` | `meta_key` PK, `meta_value` | One-time seed marker (`seeded = 1`). |
-| `dwd_batch` | `batch_id` PK AI, `batch_name` UNIQUE, `description`, `source_label`, `status`, `created_at`, `updated_at` | Batch registry. `status` ∈ `PENDING`, `RUNNING`, `READY`, `FAILED`. `source_label` records where the snapshot came from (e.g. `ODS raw inputs (current)`, `Copy of Batch A`). |
-| `dwd_batch_lob` | PK (`batch_id`, `bp_code`), `region`, `lob`, `type`, `nature` | Snapshot of `ods_lob`; FK → `dwd_batch` ON DELETE CASCADE. |
-| `dwd_batch_nb` | PK (`batch_id`, `bp_code`, `UY`, `UQ`, `assumption_type`), `in_value` | Snapshot of new-business assumptions; FK cascade. |
-| `dwd_batch_pattern` | PK (`batch_id`, `bp_code`, `assumption_type`, `ri_basis`, `DQ`), `in_value` | Snapshot of patterns; FK cascade. |
-| `dwd_uy_result` | PK (`batch_id`, `bp_code`, `UY`, `UQ`), LOB dimensions, `epi`, `lr`, `acq_r`, `ul`, `uac`, `uy_profit` | Underwriting-year ultimate results; one row per cohort quarter per LOB. FK cascade. |
-| `dwd_fy_result` | PK (`batch_id`, `bp_code`, `UY`, `UQ`, `dq`), LOB dimensions, `fy_year`, `fy_q`, `fy_quarter`, `epi`, `lr`, `acq_r`, `earn_factor`, `gep`, `gec`, `gil`, `fy_profit` | Earned results at cohort × development-quarter granularity, so FY profit can be traced back to its originating UY/UQ. Index on (`batch_id`, `fy_year`, `fy_q`). FK cascade. |
-| `dwd_run_log` | `run_id` PK AI, `run_type`, `batch_id` (no FK), `batch_name`, `trigger_source`, `status`, `started_at`, `finished_at`, `duration_ms`, `lobs_processed`, `lobs_skipped`, `n_rows_uy`, `n_rows_fy`, `message` | History of `BATCH_CALC` runs and `ODS_LOAD` events. `batch_id`/`batch_name` are snapshots, so rows survive batch deletion. |
-
-Result rows also carry the LOB classification (`region`, `lob`, `type`, `nature`) snapshotted from `dwd_batch_lob`, so historical batches remain stable if the ODS LOB master later changes.
-
-### 2.3 ADS — views consumed by the front end
-
-| View | Source | Purpose |
-|---|---|---|
-| `ads_batch_summary` | `dwd_batch` + scalar aggregates of snapshots/results/run log | Batch registry with counts, totals (`total_epi`, `total_ul`, `total_uac`, `total_uy_profit`, `total_gep`, `total_gil`, `total_gec`, `total_fy_profit`) and latest run info. |
-| `ads_lob_dimension` | `dwd_batch_lob` | Distinct Region / LOB / TYPE / NATURE values for sidebar filters. |
-| `ads_assumption_detail` | `dwd_batch_nb` + `dwd_batch` + `dwd_batch_lob` | Long-form assumptions with LOB dimensions, used by Page 2 editor and comparison. |
-| `ads_uy_result` | `dwd_uy_result` + `dwd_batch` | UY-basis rows; exposes `uac` and an `eac` alias. |
-| `ads_fy_result` | `dwd_fy_result` + `dwd_batch` | FY-basis results aggregated to financial year × LOB. |
-| `ads_fy_quarterly` | `dwd_fy_result` + `dwd_batch` | FY-basis results aggregated to financial quarter × LOB. |
-| `ads_fy_by_source` | `dwd_fy_result` + `dwd_batch` | FY results grouped by originating `UY` × financial year × LOB — powers the Page 5 UY source view. |
-| `ads_run_log` | `dwd_run_log` | Run-log history for Page 3. |
-
-### 2.4 Initialisation and seeding
-
-- `db.ensure_database()` executes `sql/schema.sql` statement by statement. All statements are idempotent (`CREATE TABLE IF NOT EXISTS`, `CREATE OR REPLACE VIEW`).
-- On application bootstrap (`app.py` → cached `bootstrap()`), `services.seed_demo_if_needed()` runs once:
-  - If `dwd_meta.seeded` is not set and no batches exist and ODS has LOB, NB and pattern rows, it creates **Batch A** from ODS and **Batch B** as a copy of Batch A, calculating each.
-  - It then writes `seeded = 1`, so deleting all batches later does not recreate them.
-- The demo database starts with `Batch A` and `Batch B` identical (EPI 2,300; UY/FY Profit 485).
-
----
-
-## 3. Calculation engine
-
-### 3.1 Formulas
-
-All monetary values are in **USD 000**. Let EPI, LR and AcqR be the cohort assumptions at underwriting year `UY` and quarter `UQ`, and let the Earned Pattern factor at development quarter `DQ` be `w(DQ)`.
-
-| Basis | Measure | Formula | Stored / shown as |
+| Table | Grain / key | Columns | Notes |
 |---|---|---|---|
-| Underwriting year (ultimate) | Ultimate Loss | `UL = EPI × LR` | `ul` |
-| | Acquisition cost | `UAC = EPI × AcqR` | `uac` (also exposed as `eac`) |
-| | UY Profit | `UY Profit = EPI − UL − UAC` | `uy_profit` |
-| Financial year (earned) | Gross Earned Premium | `GEP = EPI × w(DQ)` | `gep` |
-| | Gross Incurred Loss | `GIL = GEP × LR` | `gil` |
-| | Gross Earned Commission / acquisition cost | `GEC = GEP × AcqR` | `gec` |
-| | FY Profit | `FY Profit = GEP − GIL − GEC` | `fy_profit` |
+| `ods_lob` | one row per `bp_code` | `id`, `bp_code`, `region`, `lob`, `type`, `nature` | Global LOB master (16 rows); shared across batches; not deleted when a batch is deleted |
+| `ods_batch` | one row per batch | `batch_id` PK, `valuation_quarter` (`YYYYQn`), `valuation_round` (int ≥ 1), `batch_name` generated as `"<quarter> R<round>"`, `source_batch_id`, `created_at`, `modified_at` | Unique `(valuation_quarter, valuation_round)`; self-FK `source_batch_id ON DELETE SET NULL` |
+| `ods_data_nb` | `(batch, bp_code, assumption_type, UY, UQ)` | `id`, `valuation_quarter`, `valuation_round`, `bp_code`, `assumption_type` (`EPI`/`LR`/`AcqR`), `UY`, `UQ` (1–4), `in_value` | Assumptions at underwriting-year × underwriting-quarter grain |
+| `ods_pattern` | `(batch, bp_code, assumption_type, ri_basis, DQ)` | `id`, `valuation_quarter`, `valuation_round`, `bp_code`, `assumption_type`, `ri_basis`, `DQ`, `in_value` | Engine reads only `assumption_type = 'Earned Pattern'`; existing file also has Written / Payment rows |
 
-**Naming note:** the brief uses `UAC` in the formula list and `EAC` on the Page 4 results list. They refer to the same quantity (`EPI × AcqR`). The engine and DWD column are `uac`; the ADS view exposes `eac` as an alias and Page 4 labels it **EAC (UAC)**.
+The existing ODS rows are keyed by `(valuation_quarter, valuation_round)` rather than `batch_id`; `ods_batch` is the batch registry and provides `batch_id` to DWD. Application code enforces uniqueness of ODS keys on all writes; existing ODS tables were not given new unique indexes.
 
-**Explicitly out of scope (per brief):** retro recoveries, ULAE, discounting, risk margin, written premium, claim payments. Written Pattern and Payment Pattern are stored and lightly validated but not used. There is no UPR/DAC/reserve roll-forward.
+### 4.2 DWD tables
 
-### 3.2 Earned Pattern timing
-
-The Earned Pattern is applied from the cohort's own quarter:
-
-```
-calendar_index = UY × 4 + (UQ − 1) + (DQ − 1)
-fy_year        = calendar_index // 4
-fy_quarter     = calendar_index % 4 + 1
-```
-
-- `DQ = 1` lands in `(UY, UQ)`; `DQ = 2` lands in the next calendar quarter, and so on.
-- Only non-zero pattern factors are written to `dwd_fy_result`. For the demo pattern (`0.3, 0.2, 0.2, 0.2, 0.1`), each of the 20 cohorts produces 5 rows (100 FY rows for ABAA).
-- The FY horizon is the **full run-off** of all cohorts. For the demo data that is 2027Q1 – 2032Q4; FY totals reconcile exactly to UY totals (`GEP = EPI`, `GIL = UL`, `GEC = UAC`, `FY Profit = UY Profit`). The reference workbook stops its template output at 2031Q4; the demo deliberately extends to full run-off so that earned and ultimate results reconcile.
-
-Example (2027Q1 cohort, EPI 100, LR 0.5, AcqR 0.2, pattern 0.3 / 0.2 / 0.2 / 0.2 / 0.1):
-
-| DQ | Calendar quarter | GEP | GIL | GEC | FY Profit |
-|---|---|---|---|---|---|
-| 1 | 2027Q1 | 30.0 | 15.0 | 6.0 | 9.0 |
-| 2 | 2027Q2 | 20.0 | 10.0 | 4.0 | 6.0 |
-| 3 | 2027Q3 | 20.0 | 10.0 | 4.0 | 6.0 |
-| 4 | 2027Q4 | 20.0 | 10.0 | 4.0 | 6.0 |
-| 5 | 2028Q1 | 10.0 | 5.0 | 2.0 | 3.0 |
-
-### 3.3 `LOB` class (`lob.py`)
-
-The class is constructed with `bp_code`, LOB attributes, the LOB's new-business assumption rows and pattern rows. Steps:
-
-1. **Validate** (`validation_issues`): non-empty assumptions; supported types; numeric values; UQ 1–4; UY in range; complete `EPI / LR / AcqR` grid for every `(UY, UQ)` cohort; bounds (EPI ≥ 0, 0 ≤ LR ≤ 2, 0 ≤ AcqR ≤ 1); Earned Pattern on `ri_basis = 'ALL'` present, non-negative, positive integer DQ, and summing to 1.0 within `1e-6`.
-2. **Pivot assumptions** into one row per `(UY, UQ)` cohort (`_pivot_assumptions`).
-3. **UY ultimates** (`_calculate_uy`): compute `ul`, `uac`, `uy_profit` for each cohort quarter.
-4. **FY earned results** (`_calculate_fy`): for each cohort and each non-zero Earned Pattern point, map `DQ` to the calendar quarter and compute `gep`, `gec`, `gil`, `fy_profit`; sort by financial year/quarter, then origin.
-5. Return `LOBResult(bp_code, uy_rows, fy_rows)`. Any validation issue raises `LOBValidationError`.
-
-`LOB.calendar_quarter(UY, UQ, DQ)` is a static helper implementing the calendar arithmetic.
-
-### 3.4 Orchestration (`main.py`)
-
-`calculate_snapshot(lobs, assumptions, patterns)`:
-
-- Filters the LOB master from the batch snapshot (ordered by `bp_code`) and groups assumptions/patterns by `bp_code`.
-- Instantiates **one `LOB` per LOB in the master** and calculates it.
-- LOBs with no new-business assumptions are counted as skipped and listed in the run message (the demo has data only for ABAA, so 15 LOBs are skipped by design).
-- A LOB with invalid inputs is skipped with its reason recorded in the message; it does not abort the batch.
-- If at least one LOB produces results the outcome is OK; otherwise the run fails with a message.
-
-`run_batch_calculation(batch_id, trigger)`:
-
-1. Sets batch status `RUNNING`.
-2. Clears existing `dwd_uy_result` / `dwd_fy_result` for the batch (no stale results can survive a failed run).
-3. Loads the batch snapshot from `dwd_batch_lob` / `dwd_batch_nb` / `dwd_batch_pattern`.
-4. Calls `calculate_snapshot`.
-5. If OK: inserts results, sets batch status `READY`, log status `SUCCESS`. If not: batch `FAILED`, log `FAILED`.
-6. On any exception: batch `FAILED`, results cleared, message `Calculation failed: …` with DB secrets redacted.
-7. Appends a `BATCH_CALC` row to `dwd_run_log` (LOBs processed/skipped, rows written, duration, trigger).
-
-### 3.5 Demo reference results (Batch A = ODS inputs)
-
-**Underwriting-year basis**
-
-| UY | EPI | EAC (UAC) | UL | UY Profit | Margin |
-|---|---:|---:|---:|---:|---:|
-| 2027 | 700.0 | 140.0 | 395.0 | 165.0 | 23.6% |
-| 2028 | 400.0 | 80.0 | 240.0 | 80.0 | 20.0% |
-| 2029 | 400.0 | 80.0 | 240.0 | 80.0 | 20.0% |
-| 2030 | 400.0 | 80.0 | 240.0 | 80.0 | 20.0% |
-| 2031 | 400.0 | 80.0 | 240.0 | 80.0 | 20.0% |
-| **Total** | **2,300.0** | **460.0** | **1,355.0** | **485.0** | **21.1%** |
-
-**Financial-year basis**
-
-| FY | GEP | GEC | GIL | FY Profit | Margin |
-|---|---:|---:|---:|---:|---:|
-| 2027 | 380.0 | 76.0 | 211.5 | 92.5 | 24.3% |
-| 2028 | 560.0 | 112.0 | 327.5 | 120.5 | 21.5% |
-| 2029 | 400.0 | 80.0 | 240.0 | 80.0 | 20.0% |
-| 2030 | 400.0 | 80.0 | 240.0 | 80.0 | 20.0% |
-| 2031 | 400.0 | 80.0 | 240.0 | 80.0 | 20.0% |
-| 2032 | 160.0 | 32.0 | 96.0 | 32.0 | 20.0% |
-| **Total** | **2,300.0** | **460.0** | **1,355.0** | **485.0** | **21.1%** |
-
-These totals are asserted in `tests/test_engine.py` on synthetic inputs with the same structure, and were verified against the seeded demo data.
-
-### 3.6 Command line
-
-```
-python main.py                      # recalculate all batches
-python main.py --batch "Batch B"    # by name
-python main.py --batch 2            # by id
-python main.py --batch "Batch B" --trigger "Nightly"
-```
-
-Output prints status, LOBs processed, rows and run id; exit code 0 only when every selected batch succeeded.
-
----
-
-## 4. Business workflows
-
-### 4.1 Create a batch (Page 1)
-
-- **Source:** "ODS raw inputs (current)" (snapshot of live ODS) or any existing batch (snapshot of that batch, *including* its assumption edits — not the live ODS).
-- Validations: unique name (case-insensitive), non-empty source with LOB/NB/pattern rows.
-- The snapshot copy and the batch record are created, then the engine runs immediately. If copy or run fails before creation completes, the half-created batch is removed.
-- On success the batch is `READY`; if no LOB could be calculated it remains `FAILED` with the engine message available on the run log.
-
-### 4.2 Update Batch B assumptions (Page 2)
-
-- The editor shows Batch B's snapshot rows for the current sidebar filters: `bp_code`, `UY`, `UQ`, `EPI` (USD 000), `LR (%)`, `AcqR (%)` (percent inputs, converted to decimals on save).
-- Only `EPI`, `LR (%)` and `AcqR (%)` are editable; rows are fixed (`bp_code`, `UY`, `UQ` are disabled).
-- "Save & recalculate Batch B" is enabled only when values changed. On save:
-  1. `services.update_batch_assumptions` validates numeric values, finite values, bounds and that every key exists in the batch snapshot.
-  2. Upserts `dwd_batch_nb` for Batch B only.
-  3. Recalculates Batch B immediately and writes a `BATCH_CALC` run-log row with trigger `Business Plan`.
-  4. Flashes a success **or** warning message; if the inputs are saved but the engine can no longer calculate any LOB (for example a broken assumption grid), the flash says so and Batch B shows `FAILED`.
-- "Discard edits" resets the editor from the database.
-- The ODS tables are never modified by this page.
-
-### 4.3 Delete a batch (Page 1)
-
-- Requires selecting a batch and ticking the confirmation checkbox.
-- Deletes `dwd_batch`; snapshots and results cascade; run-log rows remain (they store `batch_id`/`batch_name` snapshots).
-- The batch selectors on Pages 2/4/5 validate their stored selection and fall back to defaults if a batch disappears.
-
-### 4.4 Run calculation (Page 3)
-
-- Scope: all batches or one batch. Calls `main.run_batch_calculation` for the scope with trigger `Data Management`; results and run log update; batches keep their snapshots.
-
-### 4.5 ODS upload (Page 3)
-
-- The upload is parsed and validated completely in memory (`excel_io.parse_upload`). Preview tabs show the parsed rows.
-- **Nothing is written unless there are zero errors.** "Load into ODS" additionally requires a confirmation checkbox.
-- Loading replaces `ods_lob`, `ods_data_nb`, `ods_pattern` transactionally and writes an `ODS_LOAD` run-log row (success or failure).
-- Existing batches are untouched (they hold snapshots). The success message tells the user to create a batch from ODS to use the new inputs.
-
----
-
-## 5. Upload format and validation rules
-
-Workbook: `.xlsx` with three data sheets named exactly `ods_lob`, `ods_data_nb`, `ods_pattern` (an `Instructions` sheet is ignored). Headers in row 1 (leading blank rows up to 10 are tolerated); data starts on row 2. An `id` column is ignored; unknown extra columns produce a warning and are ignored. Maximum 20,000 data rows per sheet.
-
-| Sheet | Required columns | Rules |
+| Table | Grain / unique key | Columns |
 |---|---|---|
-| `ods_lob` | `bp_code`, `region`, `lob`, `type`, `nature` | At least one row; all fields required; `bp_code` trimmed and upper-cased, unique. |
-| `ods_data_nb` | `valuation_quarter`, `valuation_round`, `bp_code`, `assumption_type`, `UY`, `UQ`, `in_value` | `valuation_quarter` format `YYYYQn`; `valuation_round` integer ≥ 1; `bp_code` must exist in `ods_lob`; `assumption_type` ∈ {EPI, LR, AcqR} (case-insensitive, canonicalised); `UY` 1990–2100; `UQ` 1–4; `in_value` numeric with EPI ≥ 0, 0 ≤ LR ≤ 2, 0 ≤ AcqR ≤ 1; duplicate keys rejected; at least one row; every `(bp_code, UY, UQ)` must have exactly one EPI, LR and AcqR. |
-| `ods_pattern` | `valuation_quarter`, `valuation_round`, `bp_code`, `assumption_type`, `ri_basis`, `DQ`, `in_value` | `bp_code` in `ods_lob`; `assumption_type` ∈ {Written Pattern, Earned Pattern, Payment Pattern}; `ri_basis` required (upper-cased); `DQ` integer 1–200; `in_value` ≥ 0; duplicate keys rejected; Earned Pattern must use `ri_basis = ALL`; at least one row. |
-| Cross-sheet | — | A single upload must use one `valuation_quarter` / `valuation_round` across all rows of `ods_data_nb` and `ods_pattern` (demo scope: one valuation basis at a time). Every `bp_code` with new-business rows must have an Earned Pattern (`ri_basis = ALL`) summing to 1.0 within `1e-4`. |
+| `dwd_uy_result` | `(batch_id, bp_code, UY, UQ)` | `epi`, `lr`, `acq_r`, `ul`, `uac`, `uy_profit`, `created_at` |
+| `dwd_fy_result` | `(batch_id, bp_code, UY, UQ, DQ)` | `fy`, `epi`, `lr`, `acq_r`, `earned_pattern`, `gep`, `gil`, `gec`, `fy_profit`, `created_at` |
+| `dwd_run_log` | `run_id` PK | `batch_id` (nullable, no FK), `batch_name`, `run_type` (`CALC`), `status` (`RUNNING`/`SUCCESS`/`FAILED`), `started_at`, `finished_at`, `lobs_processed`, `rows_written`, `message` |
 
-Errors are reported with sheet name and Excel row number (first 25 errors plus a count of any more). Warnings (ignored extra columns) do not block loading.
+`dwd_uy_result` and `dwd_fy_result` have `FOREIGN KEY (batch_id) REFERENCES ods_batch(batch_id) ON DELETE CASCADE`. `dwd_run_log` deliberately has no FK so run history survives batch deletion.
 
-Two download buttons on Page 3:
+### 4.3 ADS views
 
-- **Download blank template** — formatted headers + `Instructions` sheet.
-- **Download current ODS data** — the current ODS rows in the same format (edit and re-upload).
+| View | Grain | Contents / purpose |
+|---|---|---|
+| `ads_lob_dim` | one row per `bp_code` | `bp_code, region, lob, type, nature`; used for sidebar filter options and joins |
+| `ads_batch_summary` | one row per batch | `batch_id, batch_name, valuation_quarter, valuation_round, source_batch_id, source_batch_name, created_at, modified_at, data_rows, pattern_rows, last_run_at, calc_status` |
+| `ads_uy_result` | `(batch, bp_code, UY)` | `epi, eac, ul, uy_profit` summed over UQ; `lr = SUM(ul)/SUM(epi)`, `acq_r = SUM(eac)/SUM(epi)` (EPI-weighted, NULL when EPI = 0); LOB dims for filters |
+| `ads_fy_summary` | `(batch, bp_code, FY)` | `gep, gec, gil, fy_profit` summed over source UY/UQ/DQ; LOB dims |
+| `ads_fy_result` | `(batch, bp_code, UY, FY)` | `gep, gec, gil, fy_profit` by source underwriting year; used for the Page 5 UY filter and source-of-profit table |
+
+`calc_status` derivation in `ads_batch_summary`:
+
+```sql
+CASE
+  WHEN last_success.finished_at IS NULL THEN 'Not calculated'
+  WHEN last_success.finished_at >= b.modified_at THEN 'Calculated'
+  ELSE 'Pending calculation'
+END
+```
+
+`last_success` is the latest `dwd_run_log` row with `status = 'SUCCESS'` for the batch. All timestamps (`modified_at`, run times) use the database clock (`NOW(3)`), so the comparison is consistent. `ods_batch.modified_at` is bumped on create, copy, upload, and assumption save; any subsequent successful calculation marks the batch `Calculated`.
+
+**EAC naming.** The formula section calls the acquisition-cost component `UAC = EPI × AcqR`; Page 4 names it `EAC`. The engine and DWD store it as `uac`; `ads_uy_result` exposes it as `eac` and the UI labels it **EAC** with a caption noting it is also referred to as UAC.
 
 ---
 
-## 6. Front end
+## 5. Calculations
 
-### 6.1 Shell and global behaviour
+### 5.1 Underwriting-year (UY) basis
 
-- `app.py`: `st.set_page_config(layout="wide")`, CSS injection, cached bootstrap, sidebar render, flash display, page dispatch, friendly error panel (DB password redacted).
-- **Sidebar navigation:** Batch Administration, Business Plan, Data Management, Underwriting Year, Financial Year.
-- **Sidebar global filters:** multi-select **Region**, **LOB**, **TYPE**, **NATURE**. Empty selection = All. Options come from `ads_lob_dimension` (the union of batch snapshots). Filters apply to Pages 2, 4 and 5; Pages 1 and 3 are unaffected.
-- **Batch selectors (Batch A (old) / Batch B (new))** appear **only on Pages 2, 4 and 5, at the top of the page** — never in the sidebar. Defaults are batches named `Batch A` and `Batch B`, otherwise the first/second batch. If both selectors point to the same batch, a caption says all deltas are zero. A warning is shown if a selected batch's status is not `READY`.
-- Reads are cached with `st.cache_data` for 30 s; every write calls `st.cache_data.clear()`.
-- Flash messages are time-windowed (8 s) so they survive the immediate follow-up rerun that `st.data_editor` can trigger after a save.
-- Formatting: money 1 decimal with thousands separators; ratios as percentages; delta for ratio rows in percentage points (`pp`); missing values `—`. Delta cells use neutral colours (blue for positive, orange for negative, grey for zero).
-- Batch comparison tables use the column order **Batch A**, **Batch B**, **Delta (B−A)** where `Delta = Batch B − Batch A`.
+Calculated per LOB at `(UY, UQ)` grain in `LOB.calc_uy_basis()`:
 
-### 6.2 Page 1 — Batch Administration
+```
+0. EPI       = input in_value for assumption_type = 'EPI'
+1. UL        = EPI × LR
+2. UAC (EAC) = EPI × AcqR
+3. UY Profit = EPI − UL − UAC
+```
 
-- KPI tiles: Batches; Ready with results; Assumption rows stored; Latest calculation date.
-- **Create a batch** form: batch name (required, unique, ≤ 100 chars), description (optional), "Copy inputs from" (default: first existing batch; also `ODS raw inputs (current)`). Submit creates the snapshot, calculates and flashes the result.
-- **Delete a batch**: select batch, status/counts caption, explicit confirmation checkbox, delete button. Run log retained.
-- **Current batches** table: Batch, Description, Status, Source, Total EPI, UY Profit, FY Profit, Last run, Run status (amounts USD 000).
+Stored in `dwd_uy_result`. `ads_uy_result` aggregates over UQ per UY for reporting; because LR and AcqR can vary by UQ (e.g. ABAA 2027 has LR 0.5/0.6/0.5/0.6), displayed LR and AcqR are EPI-weighted: `SUM(UL)/SUM(EPI)` and `SUM(EAC)/SUM(EPI)`. UY EPI, EAC, UL and UY Profit are simple sums.
 
-### 6.3 Page 2 — Business Plan
+### 5.2 Financial-year (FY) basis
 
-1. Top-of-page Batch A (old) / Batch B (new) selectors.
-2. **Update Batch B assumptions**: editable grid (`bp_code`, `UY`, `UQ`, `EPI`, `LR (%)`, `AcqR (%)`) filtered by sidebar filters; "Save & recalculate Batch B" + "Discard edits"; saving updates Batch B's snapshot and recalculates Batch B.
-3. **Assumption comparison — Batch A vs Batch B**:
-   - KPI tiles for Batch B: Total EPI, EPI-weighted LR, EPI-weighted AcqR, each with delta vs Batch A (grey `0.0` / `0.0 pp` with no arrow when unchanged; zero delta text is explicit so tiles stay aligned).
-   - Comparison table: rows indexed by `UY` and `UQ`; column groups `EPI`, `LR`, `AcqR`; each group ordered Batch A, Batch B, Delta (B−A). EPI in USD 000; LR/AcqR in %, delta in pp. Where sidebar filters span multiple LOBs, EPI is summed and LR/AcqR are EPI-weighted at each UY/UQ.
+Calculated per LOB at `(UY, UQ, DQ)` grain in `LOB.calc_fy_basis()`:
 
-### 6.4 Page 3 — Data Management
+```
+FY          = UY + floor((UQ − 1 + DQ − 1) / 4)
+1. GEP      = EPI × EarnedPattern[DQ]
+2. GIL      = GEP × LR
+3. GEC      = GEP × AcqR
+4. FY Profit= GEP − GIL − GEC
+```
 
-1. KPI tiles: ODS LOB master rows, ODS NB assumption rows, ODS pattern rows, Batches ready.
-2. **1 · Download template**: blank template and current ODS export.
-3. **2 · Upload inputs**: `.xlsx` uploader → validation errors or pass message → preview tabs (`ods_lob`, `ods_data_nb`, `ods_pattern`, first 200 rows) → confirmation checkbox → "Load into ODS". Uploader resets after a successful load.
-4. **3 · Run calculation**: scope (All batches or a specific batch) and run button; flashes a per-batch summary.
-5. **4 · Run log**: most recent 100 runs newest first — Run, Time, Type, Batch, Trigger, Status, LOBs calc/skip, Rows UY/FY, Duration (ms), Message. ODS load rows show "ODS inputs" in Batch.
+Key modeling assumptions:
 
-### 6.5 Page 4 — Underwriting Year
+- **Earned Pattern DQ 1 is the underwriting quarter itself.** A UQ is 1–4 within the UY, so the 0-based calendar-quarter offset of development quarter DQ from the start of the UY is `(UQ − 1) + (DQ − 1)`, and dividing by 4 gives the FY offset.
+- The Earned Pattern is defined per `bp_code` (no UY dimension in `ods_pattern`). It is applied to every UQ's EPI for that LOB.
+- **Zero-weight DQs are not written to DWD**, so FY columns stop at the last year with non-zero earnings (for ABAA: 2027–2032 with DQ 1–5 non-zero).
+- Each FY row uses the LR and AcqR of its source UQ, so `ads_fy_summary` totals are consistent sums.
 
-1. Top-of-page Batch A / Batch B selectors.
-2. **UY-basis results** in tabs per selected batch (tab labels are batch names; if both selectors point to the same batch, tabs get `· Batch A` / `· Batch B` suffixes):
-   - KPI tiles: EPI, EAC (UAC), UL, UY Profit, UY Profit Margin.
-   - Annual table indexed by **UY**: `UY`, `EPI`, `EAC`, `UL`, `UY Profit`, `UY Profit Margin`, plus a bold Total row.
-   - Expander **Quarterly grid — UQ rows, UY across columns (UY column index)**: measure selector (EPI / EAC / UL / UY Profit); grid rows `Q1–Q4` + Total, columns are underwriting years + Total.
-3. **Batch comparison — selected underwriting year**: UY selector; table rows `EPI`, `EAC`, `UL`, `UY Profit`, `UY Profit Margin`; columns Batch A, Batch B, Delta (B−A).
+### 5.3 Worked example — existing batch `2026Q4 R1`, LOB `ABAA`
 
-### 6.6 Page 5 — Financial Year
+Inputs: EPI by UY×UQ (2027: 100/200/150/250; 2028–2031: 100 each quarter); LR 0.5/0.6/0.5/0.6 in 2027 and 0.6 elsewhere; AcqR 0.2; Earned Pattern DQ 1–5 = 0.3/0.2/0.2/0.2/0.1.
 
-1. Top-of-page Batch A / Batch B selectors.
-2. **FY-basis results** in tabs per selected batch:
-   - KPI tiles: GEP, GEC, GIL, FY Profit, FY Profit Margin.
-   - Table with measures as rows (`GEP`, `GEC`, `GIL`, `FY Profit`, `FY Profit Margin`) and **financial years across columns (FY column index)** 2027…2032 plus Total.
-   - Expander **Quarterly FY detail**: calendar-quarter rows with FY Quarter, GEP, GEC, GIL, FY Profit.
-3. **Batch comparison — selected financial year**: FY selector; rows `GEP`, `GEC`, `GIL`, `FY Profit`, `FY Profit Margin`; columns Batch A, Batch B, Delta (B−A).
-4. **Source of FY profit by underwriting year**:
-   - Subtitle explains each UY/UQ cohort earns into the selected FY via the Earned Pattern.
-   - **UY filter** multi-select (source underwriting years; empty = all; affects only this section; state is sanitised when the selected FY changes).
-   - Compact table rows = originating UY (+ Total); column groups `GEP`, `FY Profit` × Batch A, Batch B, Delta (B−A).
-   - Expander **Full breakdown by UY** adds `GEC` and `GIL`.
-   - The source table uses `ads_fy_by_source` (aggregated from `dwd_fy_result` by originating `UY` and `fy_year`); its UY totals reconcile to the UY-basis results.
+| UY | EPI | EAC | UL | UY Profit |
+|---|---:|---:|---:|---:|
+| 2027 | 700.00 | 140.00 | 395.00 | 165.00 |
+| 2028–2031 | 400.00 each | 80.00 each | 240.00 each | 80.00 each |
+
+| FY | GEP | GEC | GIL | FY Profit |
+|---|---:|---:|---:|---:|
+| 2027 | 380.00 | 76.00 | 211.50 | 92.50 |
+| 2028 | 560.00 | 112.00 | 327.50 | 120.50 |
+| 2029–2031 | 400.00 each | 80.00 each | 240.00 each | 80.00 each |
+| 2032 | 160.00 | 32.00 | 96.00 | 32.00 |
+
+Totals reconcile: `SUM(FY GEP) = 2,300 = SUM(EPI)` and `SUM(FY Profit) = 485 = SUM(UY Profit)`.
+
+### 5.4 LOB class and engine orchestration
+
+`lob.py` — `LOB(bp_code, data_nb, earned_pattern, region, lob, type, nature)`:
+
+- `_build_assumptions()` pivots long `ods_data_nb` rows to `(uy, uq)` rows with `epi`, `lr`, `acq_r`. It validates: numeric / finite / whole-number UY & UQ, UQ ∈ 1–4, known assumption types, no duplicates, all three assumptions per `(UY, UQ)`, non-negative values.
+- `_build_earned_pattern()` validates DQ (whole number ≥ 1, non-negative weight, no duplicate DQ, at least one non-zero weight) and adds a warning if the weights do not sum to 1.0 (allowed, reported in the run log).
+- Explicit calculation-step methods: `_calc_ultimate_loss`, `_calc_ultimate_acquisition_cost`, `_calc_uy_profit`, `_calc_gross_earned_premium`, `_calc_gross_incurred_loss`, `_calc_gross_earned_commission`, `_calc_fy_profit`.
+- `calc_uy_basis()`, `calc_fy_basis()`, and `run() -> LOBResult(bp_code, uy, fy, warnings)`.
+
+`main.py` — `run_batch(batch_id)`:
+
+1. Look up `ods_batch` (`batch_id` must exist; unknown id raises `ValueError`).
+2. Insert a `RUNNING` row in `dwd_run_log` (started_at = `NOW(3)`); keep the `run_id`.
+3. Read `ods_data_nb`, Earned Pattern rows from `ods_pattern`, and `ads_lob_dim` for the batch's `(valuation_quarter, valuation_round)`.
+4. Validate non-empty inputs; group by `bp_code`; raise if a `bp_code` is missing from `ods_lob`.
+5. **Loop over each LOB**: construct `LOB`, call `run()`, collect its UY and FY DataFrames and warnings. Warnings and LOB codes are included in the run message.
+6. In one transaction: delete existing `dwd_uy_result` / `dwd_fy_result` for the batch, bulk-insert the new rows, update the log row to `SUCCESS` with counts and message.
+7. On any exception: DWD changes are rolled back, the log row is set to `FAILED` with a truncated error message, old DWD rows remain (now stale), and a `FAILED` `RunResult` is returned rather than raised. `run_all_batches()` calls `run_batch()` for every batch chronologically. `services.run_calculation()` wraps these for the UI.
+
+CLI: `python main.py` (all batches), `python main.py --batch-id N`, `python main.py --init-db` (schema only unless combined with `--all`/`--batch-id`).
 
 ---
 
-## 7. Configuration and operation
+## 6. Batch lifecycle and state changes
 
-### 7.1 Environment
+| Action | Where | ODS effect | DWD effect | Batch status after |
+|---|---|---|---|---|
+| Create from existing | Page 1 → `services.create_batch_copy()` | Inserts `ods_batch` (source link, timestamps); copies all `ods_data_nb` and `ods_pattern` rows from source to new quarter/round | Immediately runs engine for new batch | `Calculated` on success; `Not calculated`/`Pending` if run fails |
+| Delete batch | Page 1 → `services.delete_batch()` (requires checkbox confirmation) | Deletes `ods_data_nb` & `ods_pattern` rows for the batch's quarter/round and the `ods_batch` row; LOB master untouched; derived batches' `source_batch_id` set NULL | Deletes batch's DWD rows; logs kept | Batch gone |
+| Save Batch B assumptions | Page 2 → `services.update_batch_assumptions()` | Replaces all `ods_data_nb` rows for the `bp_code`s in the edited table (all 3 types), bumps `modified_at` | Immediately runs engine for Batch B | `Calculated` on success |
+| Upload workbook | Page 3 → `services.upload_inputs()` | Upserts LOB rows present in file; creates or touches batch; replaces all `ods_data_nb` rows and Earned Pattern rows for the target batch | None (old results remain but become stale) | `Pending calculation` (or `Not calculated` for a new batch) |
+| Run calculation | Page 3 → `services.run_calculation()` | None | Overwrites DWD results for selected batch or all batches; writes run log | `Calculated` on success |
 
-`.env` (git-ignored; never committed):
+Uploading writes in a single transaction: if any insert fails, nothing is written. Batch copy commits ODS then runs the engine in a separate step (a failed calculation leaves the copied batch with its inputs and a pending status).
 
-```
-DB_HOST=...
-DB_PORT=3306
-DB_USER=...
-DB_PASSWORD=...
-DB_NAME=demo_youtube
-```
-
-`.env.example` documents the keys. Missing keys raise a clear configuration error; database error messages redact the password.
-
-### 7.2 Commands
-
-```
-streamlit run app.py        # launch the front end
-python main.py              # recalculate all batches (CLI)
-python main.py --batch 2    # recalculate one batch
-pytest -q                   # pure unit tests (engine + Excel validation)
-```
-
-The schema is created/updated automatically on first app start (`db.ensure_database`). On a populated ODS database the first start seeds Batch A and Batch B once.
-
-### 7.3 Tuning points (`config.py`)
-
-- Model conventions (USD 000 label, assumption bounds, `ALL` pattern basis, quarter count, validation tolerances, UY range, max upload rows).
-- Labels (`Batch A`, `Batch B`, comparison labels), default batch names, run-log vocabulary, page definitions.
-- Cache TTL (`CACHE_TTL_SECONDS = 30`).
+`upload_inputs()` replaces only rows where `assumption_type` is Earned Pattern in `ods_pattern`; Written/Payment rows already stored for an existing batch are preserved (and ignored). For a new batch only uploaded Earned Pattern rows exist.
 
 ---
 
-## 8. Design decisions, assumptions and limitations
+## 7. Front end
 
-1. **Batches own their inputs.** A batch is an immutable-except-for-assumptions snapshot. Assumption edits on Page 2 mutate only Batch B's snapshot; ODS stays the raw source of truth. Copying from a batch copies its edited snapshot, not ODS.
-2. **Seeding.** Batch A and Batch B are auto-created once when the database is first initialised and ODS is populated (`dwd_meta.seeded`). If ODS is empty at first start, seeding is skipped and the user uploads inputs and creates batches manually.
-3. **Only ABAA has new-business data** in the demo ODS, so the engine processes 1 of 16 LOBs and skips 15 with a clear run-log message. LOBs without data produce no rows and therefore appear empty under filters like LOB = Casualty.
-4. **EAC = UAC.** The brief's UAC (formula list) and EAC (Page 4 list) are the same measure (`EPI × AcqR`); both labels are shown as `EAC (UAC)` on Page 4 and `UAC/EAC` is exposed in the ADS view.
-5. **Full run-off.** FY results run to the end of the non-zero Earned Pattern (2032Q4 for the demo) rather than truncating at 2031Q4 as in the reference template, so that FY and UY totals reconcile.
-6. **Earned Pattern convention.** `DQ = 1` is the cohort's own quarter. Only `ri_basis = ALL` is supported for the Earned Pattern. The pattern must sum to 1.0, otherwise the LOB is not calculable and the engine reports why.
-7. **One valuation basis per upload.** Upload validation requires a single `valuation_quarter` / `valuation_round` across `ods_data_nb` and `ods_pattern`. Batch snapshots do not key by valuation quarter (demo simplification).
-8. **Multi-LOB aggregation.** The engine calculates per LOB; when the sidebar filters span LOBs with data, Page 2's comparison aggregates EPI by sum and LR/AcqR by EPI-weighted average at each UY/UQ; results pages sum measures.
-9. **Editor scope.** Page 2 edits existing cohort rows only (no adding/removing cohorts in the UI). A saved edit always triggers a recalculation of Batch B. If a bad edit makes the batch incalculable, the inputs are kept, the batch is marked `FAILED`, and the message is flashed and logged.
-10. **No stale results.** A batch's previous results are cleared before each run, so a failed run leaves no results rather than old numbers.
-11. **Run-log retention.** Log rows store `batch_id` and `batch_name` without a foreign key so history survives batch deletion.
-12. **Single currency and unit.** Everything is USD 000; no FX or unit conversion.
-13. **Scope exclusions.** No written premium / UPR / DAC / paid claims / reserves roll-forward / retro / ULAE / discounting / risk margin. Written and Payment patterns are validated and stored for future use but are not consumed by the engine.
-14. **UI guard:** `st.data_editor` is kept mounted after save so a saved grid stays in sync with the recalculated snapshot; flash messages are shown for 8 seconds across immediate follow-up reruns.
+### 7.1 Shell and global elements
+
+- `app.py` sets a wide page config, calls `db.init_schema()` once per process (`st.cache_resource`), registers the five pages with `st.navigation` (sidebar, in order 1–5), renders the sidebar filters, then runs the current page. Database connection/init errors show a friendly message.
+- **Sidebar filters**: multi-select `Region`, `LOB`, `TYPE`, `NATURE` populated from `ads_lob_dim`; empty selection = All; active selections are summarised in the sidebar. `st.session_state["filters"]` passes them to the pages; they apply to the assumption editor and all results/comparisons on Pages 2, 4 and 5 via `services.filter_by_dims()`.
+- **Batch selection**: `ui_common.select_batches()` renders `Batch A (old)` and `Batch B (new)` side by side at the top of Pages 2, 4 and 5 only (never in the sidebar). Defaults: Batch B = latest batch, Batch A = second latest (or the same batch if only one exists). Each page uses its own widget-key prefix (`bp_`, `uy_`, `fy_`) because Streamlit scopes widget state by page; sharing keys across pages would reset the selection when navigating. Batch selectors refresh if a selected batch is deleted. A warning is shown when either selected batch is not `Calculated`.
+- **Persistence pattern**: Streamlit's widget-state rules are respected by applying queued resets (`_next_create_source`, `_reset_batch_selectors`, …) at the top of Page 1 before widgets are instantiated, and by keying the Page 2 data editor with a hash of batch id, `modified_at` and active filters so it reloads after saves, uploads or filter changes.
+- **Formatting**: money `{:,.2f}`; rates as percentages (`56.43%`); rate deltas in percentage points with sign (`+1.79 pp`); years without thousands separators; timestamps `YYYY-MM-DD HH:MM:SS`; missing values as `—`.
+
+### 7.2 Page 1 — Batch Administration
+
+1. **Create a batch**: choose a source batch, valuation quarter (`YYYYQn`, default next quarter after the latest batch) and valuation round (≥ 1). A live preview shows the new batch name (`2027Q1 R1`) and blocks duplicates. On success the copied inputs are calculated immediately; the source selector advances to the new batch.
+2. **Delete a batch**: choose a batch, tick the per-batch confirmation checkbox, click Delete.
+3. **Existing batches table**: from `ads_batch_summary`, newest first: batch, quarter, round, status, source batch, data rows, earned-pattern rows, inputs modified, last calculated.
+
+### 7.3 Page 2 — Business Plan
+
+1. Batch A / Batch B selectors at the top.
+2. **Assumption update for Batch B**: editable table (`st.data_editor`) of the Batch B inputs that pass the sidebar filters: `BP Code`, `UY`, `UQ` (read-only) and `EPI`, `LR`, `AcqR` (editable; non-negative filters; fixed height with vertical scroll). Caption notes that LR/AcqR are decimals. On **Save assumptions & recalculate Batch B**:
+   - validates numeric/non-negative values and detects changed cells;
+   - if nothing changed, shows an informational message;
+   - otherwise calls `services.update_batch_assumptions()`, which replaces the `ods_data_nb` rows for the shown `bp_code`s, bumps `modified_at`, and recalculates Batch B; the page reruns with a flash message and a fresh editor grid.
+   - LOBs hidden by the sidebar filters are not modified.
+3. **Assumption comparison — Batch A vs Batch B**: rows indexed by `UY` (underwriting year); columns grouped per metric in the order `Batch A`, `Batch B`, `Delta (B−A)` for each of `EPI`, `LR`, `AcqR`. EPI is summed; LR/AcqR are EPI-weighted across the selected LOBs and UQs. Rate deltas are shown in `pp`. Data source: `ads_uy_result` for both batches.
+
+### 7.4 Page 3 — Data Management
+
+1. **Download template**: choose blank (data sheets headers only) or prefilled from an existing batch; downloads `business_plan_input_template.xlsx`.
+2. **Upload inputs**: `.xlsx` upload is validated client-side (in the app process) and previewed: target batch, LOB codes, UY range, row counts, pattern sum and warnings, plus expandable data previews. If valid, an **Upload inputs for <batch>** button writes to ODS; the uploader resets afterwards and the batch is preselected in the calculation selector. Validation errors are shown in full and nothing is written.
+3. **Run calculation**: select a batch or **All batches** (defaults to the first pending batch, else the latest) and click **Run calculation**. Results (success/failure, row counts, messages) are shown as a flash message using the run log.
+4. **Run log**: latest 50 rows from `dwd_run_log`: run id, batch, type, status, start, finish, duration, LOBs processed, rows written, message.
+
+### 7.5 Page 4 — Underwriting Year
+
+1. Batch A / Batch B selectors at the top.
+2. **UY-basis results — Batch B**: rows = `EPI`, `EAC`, `UL`, `UY Profit`; **columns = underwriting years** (column index is UY), from `ads_uy_result` aggregated to Batch B.
+3. **Batch comparison for a selected UY**: UY selector (union of UYs available in either batch under the filters); table rows = the four metrics, columns = `Batch A`, `Batch B`, `Delta (B−A)`. If a batch has no result for the chosen UY, its value is treated as zero and a note says so.
+
+### 7.6 Page 5 — Financial Year
+
+1. Batch A / Batch B selectors at the top.
+2. **FY-basis results — Batch B**: rows = `GEP`, `GEC`, `GIL`, `FY Profit`; **columns = financial years** (column index is FY), from `ads_fy_summary` aggregated to Batch B.
+3. **Batch comparison for a selected FY**:
+   - `Financial Year` selector (union of FYs in either batch under the filters).
+   - `UY filter` multi-select of source underwriting years contributing to the selected FY (options depend on the selected FY; empty = All UYs). The selection restricts the FY comparison and the source table below.
+   - Comparison table: rows = the four metrics; columns = `Batch A`, `Batch B`, `Delta (B−A)`, computed from `ads_fy_result` for the selected FY and UY filter so the UY filter applies consistently.
+   - **Source of FY profit by UY**: rows = source UY; MultiIndex columns = `GEP`, `GEC`, `GIL`, `FY Profit`, each with sub-columns `A`, `B`, `Δ` (Δ = B − A). Shows which underwriting years drive the selected financial year's profit and how Batch A and Batch B differ.
 
 ---
 
-## 9. Verification
+## 8. Excel template and upload validation
 
-- `tests/test_engine.py`: UY formulas and totals; FY spread timing (including spill into the next calendar year); calendar-quarter arithmetic; pattern-sum, incomplete-grid, missing-pattern and bounds validation; LOB loop and skip behaviour.
-- `tests/test_excel_io.py`: template sheets/headers; blank-template rejection; valid workbook round trip; pattern sum, incomplete grid, unknown LOB/type, bounds and single-valuation-basis validation; non-workbook rejection.
-- Manual/automated browser checks performed during the build: all five pages render without console errors; sidebar filters narrow results (including the empty-result case); Batch B edits save and recalculate; repeat edits and saves work; batch creation and ODS upload flows flash results; validation errors block loading; ADS views and run log show expected rows. The demo database was reset afterwards so it starts clean with Batch A and Batch B identical.
+`excel_io.build_template(batch_id=None)` creates a workbook with four sheets:
+
+| Sheet | Columns | Prefilled? |
+|---|---|---|
+| `Instructions` | Topic, Guidance | Always (workflow, batch identity, rules) |
+| `ods_lob` | `bp_code, region, lob, type, nature` | All current LOBs from `ads_lob_dim` |
+| `ods_data_nb` | `valuation_quarter, valuation_round, bp_code, assumption_type, UY, UQ, in_value` | Batch's rows if a batch is chosen; otherwise headers only |
+| `ods_pattern` | `valuation_quarter, valuation_round, bp_code, assumption_type, ri_basis, DQ, in_value` | Batch's Earned Pattern rows only if chosen; otherwise headers only |
+
+`excel_io.parse_upload(bytes)` validates the whole workbook and returns a `ParsedUpload(quarter, valuation_round, lob_df, data_nb_df, pattern_df, warnings)`; any error raises `ValueError` with an Excel-row reference and nothing is written. Rules:
+
+- Required sheets `ods_data_nb`, `ods_pattern`; sheet names are matched case-insensitively; `ods_lob` optional. Column names are normalised to lower case.
+- `ods_data_nb`: non-empty; exactly one `(valuation_quarter, valuation_round)` pair; quarter matches `^\d{4}Q[1-4]$`; round is a positive whole number; `bp_code` non-blank (normalised upper case); `assumption_type` ∈ {EPI, LR, AcqR} (case-insensitive); `UY` positive whole number; `UQ` ∈ 1–4; `in_value` numeric, finite, non-negative; no duplicate `(bp_code, assumption_type, UY, UQ)`; every `(bp_code, UY, UQ)` has all three assumptions.
+- `ods_pattern`: only `Earned Pattern` rows are used; other pattern types are ignored with a count in the warnings. Must contain ≥ 1 Earned Pattern row; Earned Pattern rows must belong to the `ods_data_nb` batch; `bp_code` non-blank; `ri_basis` optional (blank → `ALL`); `DQ` whole number ≥ 1; `in_value` finite ≥ 0; no duplicate `(bp_code, DQ)`; every data `bp_code` must have an Earned Pattern; pattern sums ≠ 1.0 produce a warning (not an error); pattern rows for `bp_code`s without data produce a warning.
+- `ods_lob` (if rows present): all five columns required and non-blank, `bp_code` upper-cased and unique; rows insert or update `ods_lob` by `bp_code` (no deletion of LOBs absent from the sheet).
+- Every `bp_code` in `ods_data_nb` must already exist in `ads_lob_dim` or be present in the uploaded `ods_lob` sheet.
+
+Template formatting: bold coloured header row, frozen header, column widths; Instructions column wraps text.
+
+---
+
+## 9. Design decisions, assumptions and limitations
+
+- **FY timing of Earned Pattern**: DQ 1 = underwriting quarter (documented in the UI captions and here). If business convention later defines DQ 1 as the first quarter after writing, only the FY formula in `LOB.calc_fy_basis()` and the captions/schema comment need updating.
+- **UY-level LR / AcqR display**: source assumptions vary by UQ; displayed UY LR/AcqR are EPI-weighted via `SUM(UL)/SUM(EPI)` and `SUM(EAC)/SUM(EPI)`, while EPI/UL/EAC/Profit are exact sums of the UQ-level calculation.
+- **EAC vs UAC**: treated as the same acquisition-cost component; UI uses EAC per the page specification and notes the UAC alias.
+- **Rounding**: calculations are stored as MySQL `DOUBLE` at full precision; rounding happens only in the UI (2 decimals / percentages / pp).
+- **Zero-weight pattern DQs** are omitted from DWD, which keeps FY ranges clean; zero-premium UQs still produce zero-value rows within the FY range of non-zero patterns.
+- **Pattern weights not summing to 1** are accepted with a visible warning; the engine does not normalise them (GEP would not equal EPI in total — arguably a deliberate stress/assumption).
+- **Batch deletion**: hard delete of ODS rows, batch and DWD results; run log is preserved as an audit trail. There is no authorisation/roles layer (single-user demo).
+- **Uploads** are target-batch replacement, not incremental merges. A workbook containing multiple batches is rejected. The target batch comes from the file, not from an extra UI selector.
+- **LOB master is global** across batches. Uploading an `ods_lob` sheet updates attributes for all batches' LOBs; the sheet cannot delete LOBs.
+- **Batch status** is determined by comparing DB timestamps (`modified_at` vs last successful run), not by storing a flag. A manual SQL change to ODS would not bump `modified_at`; use the app for input changes.
+- **Data scope**: the existing database contains one LOB (`ABAA`) and one batch (`2026Q4 R1`), but the engine, ADS views and UI are LOB-agnostic and were exercised with two LOBs and up to two batches (e.g. `ABAA` + a temporary `NEWX` LOB) during verification.
+- **Tests**: per the brief, automated tests are deferred. Verification so far was manual plus Streamlit `AppTest` page runs, engine checks against hand calculations (including FY-to-UY reconciliation), upload validation cases, and headless Chrome walkthroughs of editing/saving, batch create/delete, upload, filters and navigation.
+
+---
+
+## 10. Running the model
+
+Use the existing virtual environment at `C:\Users\actuaryalonso\Desktop\BusinessPlan\.venv`:
+
+```powershell
+cd C:\Users\actuaryalonso\Desktop\BusinessPlan_Youtube
+
+# 1) (optional) create/refresh DWD tables & ADS views; seeds ods_batch from ODS
+C:\Users\actuaryalonso\Desktop\BusinessPlan\.venv\Scripts\python.exe main.py --init-db
+
+# 2) calculate all batches (or --batch-id 1 for one batch)
+C:\Users\actuaryalonso\Desktop\BusinessPlan\.venv\Scripts\python.exe main.py
+
+# 3) launch the front end
+C:\Users\actuaryalonso\Desktop\BusinessPlan\.venv\Scripts\streamlit.exe run app.py
+```
+
+The Streamlit app also runs `init_schema()` on startup (cached per process). `.env` must be present in the project root with `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME` (see `.env.example`).
+
+Typical demo flow:
+
+1. **Batch Administration** or **Data Management** — existing `2026Q4 R1` is already available and calculated.
+2. **Batch Administration** — create `2027Q1 R1` by copying `2026Q4 R1` (copies inputs and recalculates automatically).
+3. **Business Plan** — with Batch A = `2026Q4 R1`, Batch B = `2027Q1 R1`, edit Batch B EPI / LR / AcqR and save; review the UY-indexed comparison table.
+4. **Data Management** — download the template (prefilled or blank), modify, upload, preview, run calculation, and inspect the run log.
+5. **Underwriting Year / Financial Year** — review Batch B results and A vs B comparisons; on Page 5 filter by source UY for the selected FY.
+
+---
+
+## 11. Suggested automated tests (later stage)
+
+- `lob.py`: UY and FY formulas on hand-computed fixtures, DQ→FY mapping boundaries (UQ 4 + DQ 2 crossing into next FY), pattern sum ≠ 1 warning, validation errors (missing assumptions, duplicates, negative values, bad UQ).
+- `main.py`: full batch write/read round-trip, rollback on failure, run log `SUCCESS`/`FAILED`, transaction isolation on delete/replace.
+- `services.py`: batch copy/delete cascades, assumption replacement scoped to bp_codes, upload replace semantics, weighted aggregations, filter application.
+- `excel_io.py`: template round-trip, each validation reject case, ignored pattern rows, LOB upsert and unknown `bp_code`.
+- Streamlit: `AppTest` page smoke tests, filter propagation, batch selector defaults, save/upload/run button flows.

@@ -1,231 +1,284 @@
-"""Page 3 — Data Management: templates, ODS upload, engine run and run log."""
+"""Page 3 — Data Management: template, upload, calculation run, run log."""
 from __future__ import annotations
 
+import pandas as pd
 import streamlit as st
 
-import config
-import db
 import excel_io
 import services
-import ui_common as ui
-import ui_tables as tables
+import ui_common
+import ui_tables
 
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
-def render(filters: dict[str, list[str]] | None = None) -> None:
-    ui.page_header("data_management")
-
-    ods = services.get_ods_tables()
-    batches = services.get_batch_summary()
-    n_ready = int((batches["status"] == config.BATCH_READY).sum()) if not batches.empty else 0
-
-    ui.metric_row(
-        [
-            {"label": "ODS · LOB master rows", "value": f"{len(ods['lob']):,}",
-             "help": "Rows in ods_lob."},
-            {"label": "ODS · NB assumption rows", "value": f"{len(ods['nb']):,}",
-             "help": "Rows in ods_data_nb (EPI, LR, AcqR)."},
-            {"label": "ODS · Pattern rows", "value": f"{len(ods['pattern']):,}",
-             "help": "Rows in ods_pattern (Written, Earned, Payment)."},
-            {"label": "Batches ready", "value": f"{n_ready} / {len(batches)}",
-             "help": "Batches whose latest calculation produced results."},
-        ]
+def render() -> None:
+    ui_common.page_header(
+        "Data Management",
+        "Download the input template, upload ODS inputs, run the calculation engine and "
+        "review the run log.",
     )
+    ui_common.show_flash()
+
+    batches = services.list_batches()
+    ordered = (
+        batches.sort_values(["valuation_quarter", "valuation_round"]).reset_index(drop=True)
+        if not batches.empty
+        else batches
+    )
+    ids = [int(b) for b in ordered["batch_id"].tolist()] if not ordered.empty else []
+    names = (
+        dict(zip(ids, ordered["batch_name"].astype(str).tolist())) if not ordered.empty else {}
+    )
+    existing_names = set(batches["batch_name"].astype(str).tolist()) if not batches.empty else set()
 
     # ------------------------------------------------------------------
     # 1. Download template
     # ------------------------------------------------------------------
-    st.write("")
-    ui.section_header(
-        "1 · Download template",
-        "Use the blank workbook for a fresh upload, or export the current ODS tables, edit them and upload the result.",
-    )
     with st.container(border=True):
-        template_bytes = excel_io.build_template_workbook()
-        current_bytes = excel_io.build_current_data_workbook(ods["lob"], ods["nb"], ods["pattern"])
-        col1, col2 = st.columns(2)
-        with col1:
-            st.download_button(
-                "Download blank template",
-                data=template_bytes,
-                file_name="ods_template.xlsx",
-                mime=XLSX_MIME,
-                key="dl_ods_template",
-                width="stretch",
-            )
-        with col2:
-            st.download_button(
-                "Download current ODS data",
-                data=current_bytes,
-                file_name="ods_current_inputs.xlsx",
-                mime=XLSX_MIME,
-                key="dl_ods_current",
-                width="stretch",
-            )
+        st.subheader("1 · Download template")
         st.caption(
-            "Workbook sheets: ods_lob, ods_data_nb and ods_pattern, plus an Instructions sheet. "
-            "Do not rename the sheets or the header row; leave the database-managed id column out."
+            "The Excel template contains Instructions, ods_lob, ods_data_nb and ods_pattern sheets. "
+            "Download a blank template (data sheets with headers only) or prefill it from an existing batch."
         )
+        source_options = [0] + ids
+        source_labels = {0: "Blank template (headers only)"}
+        source_labels.update({i: f"Prefilled from {names[i]}" for i in ids})
+        default_source = ids[-1] if ids else 0
+        if st.session_state.get("template_source") not in source_options:
+            st.session_state["template_source"] = default_source
+
+        source_id = st.selectbox(
+            "Template content",
+            options=source_options,
+            key="template_source",
+            format_func=lambda i: source_labels.get(i, str(i)),
+        )
+        try:
+            template_bytes = excel_io.build_template(None if source_id == 0 else int(source_id))
+        except Exception as exc:  # noqa: BLE001
+            st.error(f"Could not build the template: {exc}")
+        else:
+            st.download_button(
+                "Download Excel template",
+                data=template_bytes,
+                file_name="business_plan_input_template.xlsx",
+                mime=XLSX_MIME,
+                key="download_template_btn",
+            )
 
     # ------------------------------------------------------------------
     # 2. Upload inputs
     # ------------------------------------------------------------------
-    st.write("")
-    ui.section_header(
-        "2 · Upload inputs",
-        "Upload a completed .xlsx workbook. The whole file is validated first; ODS tables are replaced only when there are no errors.",
-    )
-    version = int(st.session_state.get("ods_uploader_version", 0))
     with st.container(border=True):
-        uploaded = st.file_uploader(
-            "ODS workbook (.xlsx)",
-            type=["xlsx"],
-            key=f"ods_upload_{version}",
-            help="Use the template structure: sheets ods_lob, ods_data_nb and ods_pattern.",
+        st.subheader("2 · Upload inputs")
+        st.caption(
+            "Upload a filled .xlsx template. The whole workbook is validated before anything is "
+            "written. For the target batch, assumptions (ods_data_nb) and Earned Pattern rows "
+            "are replaced; other batches are untouched. LOB rows in ods_lob are inserted or updated."
         )
-        if uploaded is None:
-            st.caption(
-                "No file selected — the current ODS tables are unchanged. After loading, existing batches "
-                "keep their snapshots; create a batch from ODS on Batch Administration to use the new inputs."
-            )
-        else:
-            parsed = excel_io.parse_upload(uploaded.getvalue())
-            if parsed.errors:
-                st.error(
-                    f"Validation failed with {len(parsed.errors)} error(s). Nothing was written to the ODS tables.\n\n"
-                    + "\n".join(f"- {message}" for message in parsed.errors)
-                )
+
+        upload_nonce = int(st.session_state.get("upload_nonce", 0))
+        uploaded = st.file_uploader(
+            "Choose an Excel workbook (.xlsx)",
+            type=["xlsx"],
+            key=f"upload_file_{upload_nonce}",
+        )
+
+        parsed: excel_io.ParsedUpload | None = None
+        if uploaded is not None:
+            try:
+                parsed = excel_io.parse_upload(uploaded.getvalue())
+            except ValueError as exc:
+                st.error(f"Upload rejected: {exc}")
+            except Exception as exc:  # noqa: BLE001
+                st.error(f"Could not validate the workbook: {exc}")
             else:
-                st.success(
-                    f"Validation passed — ods_lob {len(parsed.lobs):,} rows · "
-                    f"ods_data_nb {len(parsed.nb):,} rows · ods_pattern {len(parsed.patterns):,} rows."
+                exists = parsed.batch_name in existing_names
+                mode = (
+                    "existing batch — its ODS assumptions and Earned Pattern will be replaced"
+                    if exists
+                    else "new batch — it will be created"
                 )
-            if parsed.warnings:
-                st.warning("Notes: " + " ".join(parsed.warnings))
+                st.markdown(f"**Validated workbook — target batch: {parsed.batch_name}** ({mode})")
 
-            any_rows = not (parsed.lobs.empty and parsed.nb.empty and parsed.patterns.empty)
-            if any_rows:
-                with st.expander("Preview parsed rows", expanded=parsed.ok):
-                    tab_lob, tab_nb, tab_pat = st.tabs(
-                        [
-                            f"ods_lob ({len(parsed.lobs):,})",
-                            f"ods_data_nb ({len(parsed.nb):,})",
-                            f"ods_pattern ({len(parsed.patterns):,})",
-                        ]
+                uy_values = parsed.uy_values
+                uy_range = (
+                    f"{uy_values[0]}–{uy_values[-1]}" if len(uy_values) > 1
+                    else (str(uy_values[0]) if uy_values else "—")
+                )
+                pattern_summary = " · ".join(
+                    f"{bp}: {total:.4f}" for bp, total in parsed.pattern_sums.items()
+                )
+                c1, c2, c3, c4, c5 = st.columns(5)
+                c1.metric("LOB codes", ", ".join(parsed.bp_codes))
+                c2.metric("UY range", uy_range)
+                c3.metric("Assumption rows", f"{len(parsed.data_nb_df):,}")
+                c4.metric("Earned Pattern rows", f"{len(parsed.pattern_df):,}")
+                c5.metric("Pattern sum", pattern_summary if len(pattern_summary) <= 28 else "see preview")
+
+                for warning in parsed.warnings:
+                    st.warning(warning)
+
+                with st.expander("Preview validated data"):
+                    data_preview = parsed.data_nb_df.rename(
+                        columns={
+                            "valuation_quarter": "valuation_quarter",
+                            "valuation_round": "valuation_round",
+                            "bp_code": "bp_code",
+                            "assumption_type": "assumption_type",
+                            "uy": "UY",
+                            "uq": "UQ",
+                            "in_value": "in_value",
+                        }
                     )
-                    with tab_lob:
-                        st.dataframe(parsed.lobs.head(200), hide_index=True, width="stretch")
-                        if len(parsed.lobs) > 200:
-                            st.caption("Showing the first 200 parsed rows.")
-                    with tab_nb:
-                        st.dataframe(parsed.nb.head(200), hide_index=True, width="stretch")
-                        if len(parsed.nb) > 200:
-                            st.caption("Showing the first 200 parsed rows.")
-                    with tab_pat:
-                        st.dataframe(parsed.patterns.head(200), hide_index=True, width="stretch")
-                        if len(parsed.patterns) > 200:
-                            st.caption("Showing the first 200 parsed rows.")
+                    st.markdown("**ods_data_nb**")
+                    st.dataframe(data_preview, hide_index=True, width="stretch")
+                    pattern_preview = parsed.pattern_df.rename(
+                        columns={
+                            "valuation_quarter": "valuation_quarter",
+                            "valuation_round": "valuation_round",
+                            "bp_code": "bp_code",
+                            "assumption_type": "assumption_type",
+                            "ri_basis": "ri_basis",
+                            "dq": "DQ",
+                            "in_value": "in_value",
+                        }
+                    )
+                    st.markdown("**ods_pattern (Earned Pattern rows)**")
+                    st.dataframe(pattern_preview, hide_index=True, width="stretch")
 
-            if parsed.ok:
-                confirm = st.checkbox(
-                    "Replace the current ODS tables with this validated upload. "
-                    "Existing batches keep their own snapshots.",
-                    key=f"ods_confirm_{version}",
-                )
                 if st.button(
-                    "Load into ODS",
+                    f"Upload inputs for {parsed.batch_name}",
                     type="primary",
-                    key=f"ods_load_{version}",
-                    disabled=not confirm,
+                    key="upload_inputs_btn",
                 ):
                     try:
-                        counts = services.load_ods_inputs(
-                            parsed.lobs, parsed.nb, parsed.patterns, trigger="Data Management"
-                        )
-                    except Exception as exc:
-                        st.error("Could not load the ODS inputs: " + db.sanitize_error(exc))
+                        result = services.upload_inputs(parsed)
+                    except Exception as exc:  # noqa: BLE001
+                        st.error(f"Upload failed and nothing was written: {exc}")
                     else:
-                        for key in (f"ods_confirm_{version}", f"ods_upload_{version}"):
-                            st.session_state.pop(key, None)
-                        st.session_state["ods_uploader_version"] = version + 1
-                        ui.set_flash(
-                            "success",
-                            f"ODS inputs loaded — ods_lob {counts['lob']}, ods_data_nb {counts['nb']}, "
-                            f"ods_pattern {counts['pattern']} rows. Existing batches were not changed. "
-                            "Create a new batch from ODS on Batch Administration to use this upload.",
+                        verb = "Created" if result["created"] else "Updated"
+                        lob_note = (
+                            f" {result['lob_rows_upserted']} LOB master row(s) inserted/updated."
+                            if result["lob_rows_upserted"]
+                            else ""
                         )
+                        ui_common.flash(
+                            "success",
+                            f"{verb} {result['batch_name']}: replaced {result['data_rows']} "
+                            f"assumption rows and {result['pattern_rows']} Earned Pattern rows."
+                            f"{lob_note} Now run the calculation in step 3 to refresh results.",
+                        )
+                        st.session_state["upload_nonce"] = upload_nonce + 1
+                        st.session_state["calc_batch_sel"] = result["batch_id"]
                         st.rerun()
 
     # ------------------------------------------------------------------
     # 3. Run calculation
     # ------------------------------------------------------------------
-    st.write("")
-    ui.section_header(
-        "3 · Run calculation",
-        "Recalculate one batch or all batches from their own input snapshots. Every run is appended to the run log.",
-    )
     with st.container(border=True):
-        if batches.empty:
-            st.info("No batches exist yet. Create one on Batch Administration once the ODS inputs are populated.")
+        st.subheader("3 · Run calculation")
+        st.caption(
+            "Runs the engine over every LOB in the selected batch: UY basis (UL, EAC, UY Profit) "
+            "and FY basis (GEP, GIL, GEC, FY Profit). Existing DWD results for the batch are "
+            "overwritten and a run log entry is written."
+        )
+        if not ids:
+            st.info("No batches available. Upload inputs in step 2 to create the first batch.")
         else:
-            names = {int(r.batch_id): str(r.batch_name) for r in batches.itertuples(index=False)}
-            scope_options = [0] + [int(v) for v in batches["batch_id"].tolist()]
-            if "dm_run_scope" in st.session_state and st.session_state["dm_run_scope"] not in scope_options:
-                del st.session_state["dm_run_scope"]
-            if "dm_run_scope" not in st.session_state:
-                st.session_state["dm_run_scope"] = 0
+            calc_options = [0] + ids
+            calc_labels = {0: "All batches"}
+            calc_labels.update(names)
+            pending = ordered[ordered["calc_status"] != "Calculated"]["batch_id"].tolist()
+            default_calc = int(pending[0]) if pending else ids[-1]
+            if st.session_state.get("calc_batch_sel") not in calc_options:
+                st.session_state["calc_batch_sel"] = default_calc
 
-            def _scope_label(value: int) -> str:
-                if value == 0:
-                    return f"All batches ({len(names)})"
-                return f"{names.get(value, '?')} (Batch ID {value})"
+            selected_batch = st.selectbox(
+                "Batch to calculate",
+                options=calc_options,
+                key="calc_batch_sel",
+                format_func=lambda i: calc_labels.get(i, str(i)),
+            )
+            if selected_batch != 0:
+                row = ordered[ordered["batch_id"] == selected_batch].iloc[0]
+                st.caption(
+                    f"Status of {row['batch_name']}: {row['calc_status']} · "
+                    f"last calculated {ui_common.format_ts(row['last_run_at'])}"
+                )
+            else:
+                st.caption(f"{len(ids)} batch(es) will be calculated one after another.")
 
-            col_scope, col_btn = st.columns([2.2, 1.0], vertical_alignment="bottom")
-            with col_scope:
-                scope = st.selectbox("Scope", options=scope_options, key="dm_run_scope", format_func=_scope_label)
-            with col_btn:
-                run_clicked = st.button("Run calculation", type="primary", key="dm_run_btn", width="stretch")
-            if run_clicked:
+            if st.button("Run calculation", type="primary", key="run_calc_btn"):
                 try:
-                    summaries = services.run_calculation(
-                        None if int(scope) == 0 else int(scope), trigger="Data Management"
+                    results = services.run_calculation(
+                        None if selected_batch == 0 else int(selected_batch)
                     )
-                except Exception as exc:
-                    st.error("Calculation could not start: " + db.sanitize_error(exc))
+                except Exception as exc:  # noqa: BLE001
+                    st.error(f"Could not run calculation: {exc}")
                 else:
-                    if not summaries:
-                        ui.set_flash("info", "No batches exist to calculate.")
+                    if not results:
+                        st.info("No batches to calculate.")
                     else:
-                        parts: list[str] = []
-                        for summary in summaries:
-                            status_text = "Success" if summary.ok else "Failed"
-                            part = (
-                                f"{summary.batch_name}: {status_text} — {summary.lobs_processed} LOB(s) processed, "
-                                f"{summary.n_rows_uy} UY rows, {summary.n_rows_fy} FY rows"
+                        ok = [r for r in results if r.status == "SUCCESS"]
+                        failed = [r for r in results if r.status != "SUCCESS"]
+                        if not failed:
+                            detail = "; ".join(
+                                f"{r.batch_name}: {r.message}" for r in ok
                             )
-                            if not summary.ok:
-                                part += f" ({summary.message})"
-                            parts.append(part)
-                        ui.set_flash(
-                            "success" if all(s.ok for s in summaries) else "warning",
-                            f"Calculation finished for {len(summaries)} batch(es). " + " · ".join(parts),
-                        )
-                    st.rerun()
+                            ui_common.flash(
+                                "success",
+                                f"Calculation completed for {len(ok)} batch(es). {detail}",
+                            )
+                        else:
+                            parts = [
+                                f"{r.batch_name} failed — {r.message}" for r in failed
+                            ] + [
+                                f"{r.batch_name} succeeded — {r.rows_written} DWD rows"
+                                for r in ok
+                            ]
+                            ui_common.flash(
+                                "error" if not ok else "warning",
+                                f"Calculation finished with {len(failed)} failure(s). "
+                                + " | ".join(parts),
+                            )
+                        st.rerun()
 
     # ------------------------------------------------------------------
     # 4. Run log
     # ------------------------------------------------------------------
-    st.write("")
-    ui.section_header(
-        "4 · Run log",
-        "Most recent 100 engine calculations and ODS loads, newest first.",
-    )
-    log = services.get_run_log(100)
+    st.subheader("4 · Run log")
+    try:
+        log = services.get_run_log(50)
+    except Exception as exc:  # noqa: BLE001
+        st.error(f"Could not load the run log: {exc}")
+        return
+
     if log.empty:
-        st.info("No runs recorded yet.")
-    else:
-        st.dataframe(tables.build_run_log_table(log), hide_index=True, width="stretch")
-        ui.unit_note(
-            "LOBs = processed / skipped · Rows UY/FY = result rows written · Duration in milliseconds on the app server."
-        )
+        st.info("No calculation runs yet.")
+        return
+
+    display = pd.DataFrame(
+        {
+            "Run": log["run_id"].astype(int),
+            "Batch": log["batch_name"].fillna("—").astype(str),
+            "Type": log["run_type"].astype(str),
+            "Status": log["status"].astype(str),
+            "Started": log["started_at"].map(ui_common.format_ts),
+            "Finished": log["finished_at"].map(ui_common.format_ts),
+            "Duration": log["duration_s"].map(ui_tables.fmt_duration),
+            "LOBs": log["lobs_processed"].astype(int),
+            "Rows written": log["rows_written"].astype(int),
+            "Message": log["message"].fillna("").astype(str),
+        }
+    )
+    st.dataframe(
+        display,
+        hide_index=True,
+        width="stretch",
+        column_config={
+            "Message": st.column_config.TextColumn("Message", width="large"),
+        },
+    )
+    st.caption("Showing the latest 50 calculation runs (newest first).")

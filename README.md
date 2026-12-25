@@ -1,82 +1,49 @@
-# Reinsurance Business Plan Demo
+# Reinsurance Business Plan Model (demo_youtube)
 
-A compact reinsurer business-plan model: **MySQL** holds the data, a **Python** engine performs the calculations, and **Streamlit** provides the front end.
+MySQL + Python + Streamlit demo of a reinsurer business plan model.
 
 ```
-ODS inputs → Python engine (per LOB) → DWD results → ADS views → Streamlit pages
+ODS (MySQL inputs) → Python engine (lob.py, main.py) → DWD (MySQL outputs) → ADS views → Streamlit (app.py)
 ```
 
-Full technical design: [DESIGN.md](DESIGN.md).
+See [DESIGN.md](DESIGN.md) for the full technical design (schema, formulas, batch lifecycle, page specifications, assumptions, validation rules).
 
 ## Quick start
 
-1. Create `.env` from `.env.example` and fill in the MySQL connection details (`DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`). `.env` is git-ignored — never commit it.
-2. Install dependencies (or use your existing virtual environment):
+Use the virtual environment at `C:\Users\actuaryalonso\Desktop\BusinessPlan\.venv`.
 
-   ```
-   pip install -r requirements.txt
-   ```
+```powershell
+cd C:\Users\actuaryalonso\Desktop\BusinessPlan_Youtube
 
-3. Launch the app:
+# one-off: create DWD tables / ADS views and seed ods_batch (idempotent)
+C:\Users\actuaryalonso\Desktop\BusinessPlan\.venv\Scripts\python.exe main.py --init-db
 
-   ```
-   streamlit run app.py
-   ```
+# calculate all batches (or: --batch-id 1)
+C:\Users\actuaryalonso\Desktop\BusinessPlan\.venv\Scripts\python.exe main.py
 
-On first start the app creates any missing DWD tables and ADS views from `sql/schema.sql`. If the ODS tables are populated (`ods_lob`, `ods_data_nb`, `ods_pattern`), it seeds **Batch A** (from ODS) and **Batch B** (a copy of Batch A) and calculates both.
+# launch the Streamlit app
+C:\Users\actuaryalonso\Desktop\BusinessPlan\.venv\Scripts\streamlit.exe run app.py
+```
+
+Database credentials live in `.env` (git-ignored); copy `.env.example` and fill in `DB_HOST`, `DB_PORT`, `DB_USER`, `DB_PASSWORD`, `DB_NAME`. The database `demo_youtube` already contains the ODS data (batch `2026Q4 R1`, LOB `ABAA`).
 
 ## Pages
 
 | # | Page | What it does |
 |---|---|---|
-| 1 | **Batch Administration** | Create a batch (copy an existing batch or current ODS inputs), delete a batch, and see the batch summary table. |
-| 2 | **Business Plan** | Select Batch A (old) / Batch B (new); edit Batch B's EPI, LR and AcqR; save to recalculate; compare Batch A, Batch B and Delta (B−A) by UY/UQ. |
-| 3 | **Data Management** | Download the blank template or current ODS data, upload and validate an ODS workbook, run the calculation, inspect the run log. |
-| 4 | **Underwriting Year** | UY-basis results (EPI, EAC, UL, UY Profit) per batch, a quarterly grid with UY across columns, and a batch comparison for a selected UY. |
-| 5 | **Financial Year** | FY-basis results (GEP, GEC, GIL, FY Profit) with financial years across columns, a batch comparison for a selected FY, and a UY filter showing the source of FY profit by underwriting year. |
+| 1 | Batch Administration | Create a batch by copying an existing one (valuation quarter + round), delete a batch, review all batches |
+| 2 | Business Plan | Batch A/B selection, update Batch B assumptions (EPI, LR, AcqR), UY-indexed EPI/LR/AcqR comparison (A, B, Delta) |
+| 3 | Data Management | Download Excel template, upload inputs with validation, run calculation, view run log |
+| 4 | Underwriting Year | Batch B UY-basis results (EPI, EAC, UL, UY Profit) by UY column; comparison for a selected UY |
+| 5 | Financial Year | Batch B FY-basis results (GEP, GEC, GIL, FY Profit) by FY column; comparison for a selected FY with a UY source filter and source-of-profit-by-UY table |
 
-The sidebar holds the navigation and four global multi-select filters (**Region**, **LOB**, **TYPE**, **NATURE**; empty selection = All; applied on Pages 2, 4 and 5). Batch A / Batch B selectors live at the top of Pages 2, 4 and 5, not in the sidebar.
+Sidebar filters (Region, LOB, TYPE, NATURE; empty = All) apply across the comparison and results pages. Batch A / Batch B selectors appear at the top of Pages 2, 4 and 5 only.
 
-## Model summary
+## Key files
 
-All amounts are USD 000. For each underwriting-year cohort (UY, UQ):
-
-| Measure | Formula |
-|---|---|
-| UL | EPI × LR |
-| UAC (shown as EAC) | EPI × AcqR |
-| UY Profit | EPI − UL − UAC |
-| GEP | EPI × Earned Pattern[DQ] |
-| GIL | GEP × LR |
-| GEC | GEP × AcqR |
-| FY Profit | GEP − GIL − GEC |
-
-The Earned Pattern is applied from the cohort's own quarter (`DQ = 1` lands in `UY/UQ`), through full run-off. Retro recoveries, ULAE, discounting, risk margin, written premium and claim payments are intentionally excluded; Written Pattern and Payment Pattern are stored but not used.
-
-With the demo ODS data (ABAA only, 20 cohorts), both Batch A and Batch B start at **EPI 2,300.0**, **UL 1,355.0**, **UAC 460.0**, **UY/FY Profit 485.0**. The other 15 LOBs have no new-business data and are skipped with a note in the run log.
-
-## Command line and tests
-
-```
-python main.py                     # recalculate all batches
-python main.py --batch "Batch B"   # recalculate one batch by name or id
-pytest -q                          # engine and Excel validation unit tests (no DB required)
-```
-
-## Project layout
-
-```
-app.py                  Streamlit shell (bootstrap, sidebar, page dispatch)
-page_*.py               One module per page (batch admin, business plan, data management, UY, FY)
-config.py               Environment loading + model/UI configuration
-db.py                   MySQL engine, schema init, ODS/DWD/ADS reads & writes
-lob.py                  LOB class: validation + UY and FY calculation steps
-main.py                 Engine orchestration + CLI
-services.py             Cached ADS reads + business workflows
-excel_io.py             Template/export builders and upload validation
-ui_common.py            Theme, sidebar, batch selectors, formatting helpers
-ui_tables.py            Display-ready table and Styler builders
-sql/schema.sql          ODS, DWD tables and ADS views
-tests/                  Unit tests
-DESIGN.md               Technical design document
-```
+- `sql/schema.sql` — ODS batch master, DWD tables, ADS views
+- `lob.py` — `LOB` class with UY and FY calculation steps
+- `main.py` — engine orchestration (loops LOBs per batch, writes DWD, logs runs) + CLI
+- `services.py` — batch admin, assumptions, uploads, ADS reads, aggregations
+- `excel_io.py` — template builder and upload validation
+- `app.py` + `page_*.py` — Streamlit shell, sidebar filters and the five pages

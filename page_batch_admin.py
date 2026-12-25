@@ -1,190 +1,207 @@
-"""Page 1 — Batch Administration: create, delete and inspect batches."""
+"""Page 1 — Batch Administration."""
 from __future__ import annotations
 
+import pandas as pd
 import streamlit as st
 
 import config
-import db
 import services
-import ui_common as ui
-import ui_tables as tables
+import ui_common
 
 
-def _status_label(value: str) -> str:
-    return {
-        config.BATCH_READY: "Ready",
-        config.BATCH_FAILED: "Failed",
-        config.BATCH_RUNNING: "Running",
-        config.BATCH_PENDING: "Pending",
-    }.get(str(value), str(value).title())
-
-
-def render(filters: dict[str, list[str]] | None = None) -> None:
-    ui.page_header("batch_admin")
-    batches = services.get_batch_summary()
-    n_total = len(batches)
-    n_ready = int((batches["status"] == config.BATCH_READY).sum()) if n_total else 0
-    n_assumptions = int(batches["n_assumptions"].sum()) if n_total else 0
-    last_run = batches["last_run_at"].dropna().max() if n_total else None
-    last_run_text = ui.fmt_timestamp(last_run)
-    last_run_date = last_run_text.split(" ")[0] if last_run_text != "—" else "—"
-    last_run_help = (
-        f"Most recent batch calculation started at {last_run_text}."
-        if last_run_text != "—"
-        else "No batch calculation has run yet."
+def _summary_table(batches: pd.DataFrame) -> pd.DataFrame:
+    df = batches.sort_values(
+        ["valuation_quarter", "valuation_round"], ascending=False
+    ).reset_index(drop=True)
+    return pd.DataFrame(
+        {
+            "Batch": df["batch_name"].astype(str),
+            "Valuation quarter": df["valuation_quarter"].astype(str),
+            "Round": df["valuation_round"].astype(int),
+            "Status": df["calc_status"].astype(str),
+            "Source batch": df["source_batch_name"].fillna("—"),
+            "Data rows": df["data_rows"].astype(int),
+            "Earned pattern rows": df["pattern_rows"].astype(int),
+            "Inputs modified": df["modified_at"].map(ui_common.format_ts),
+            "Last calculated": df["last_run_at"].map(ui_common.format_ts),
+        }
     )
 
-    ui.metric_row(
-        [
-            {"label": "Batches", "value": str(n_total)},
-            {"label": "Ready with results", "value": str(n_ready),
-             "help": "Batches whose latest calculation produced UY and FY results."},
-            {"label": "Assumption rows stored", "value": f"{n_assumptions:,}",
-             "help": "EPI, LR and AcqR rows across all batch snapshots."},
-            {"label": "Latest calculation", "value": last_run_date, "help": last_run_help},
-        ]
+
+def _apply_pending_state() -> None:
+    """Apply widget-state changes before any widget is instantiated in this run."""
+    next_source = st.session_state.pop("_next_create_source", None)
+    if next_source is not None:
+        st.session_state["create_source_batch"] = next_source
+    if st.session_state.pop("_reset_new_batch_fields", False):
+        st.session_state.pop("new_batch_quarter", None)
+        st.session_state.pop("new_batch_round", None)
+    if st.session_state.pop("_reset_batch_selectors", False):
+        st.session_state.pop("delete_batch_sel", None)
+
+
+def render() -> None:
+    _apply_pending_state()
+    ui_common.page_header(
+        "Batch Administration",
+        "Create and delete business-plan batches and monitor their calculation status. "
+        "A batch is identified by valuation quarter and round, e.g. 2026Q4 R1.",
     )
+    ui_common.show_flash()
 
-    left, right = st.columns([1.65, 1], gap="large")
+    batches = services.list_batches()
+    ordered = (
+        batches.sort_values(["valuation_quarter", "valuation_round"]).reset_index(drop=True)
+        if not batches.empty
+        else batches
+    )
+    ids = [int(b) for b in ordered["batch_id"].tolist()] if not ordered.empty else []
+    names = (
+        dict(zip(ids, ordered["batch_name"].astype(str).tolist())) if not ordered.empty else {}
+    )
+    existing_names = set(batches["batch_name"].astype(str).tolist()) if not batches.empty else set()
 
     # ------------------------------------------------------------------
-    # Create a batch
+    # 1. Create a batch (copy from existing)
     # ------------------------------------------------------------------
-    with left:
-        with st.container(border=True):
-            ui.section_header(
-                "Create a batch",
-                "A batch is an independent snapshot of inputs plus its own calculated results. "
-                "Copy an existing batch or start from the current raw ODS inputs.",
+    with st.container(border=True):
+        st.subheader("1 · Create a batch")
+        st.caption(
+            "Copies the assumptions and patterns of an existing batch into a new valuation "
+            "quarter and round, then runs the calculation for the new batch."
+        )
+        if ordered.empty:
+            st.info(
+                "No batches exist yet. Upload inputs on the Data Management page to create "
+                "the first batch; afterwards you can copy it here."
             )
-            batch_ids = [int(v) for v in batches["batch_id"].tolist()] if n_total else []
-            names = {int(r.batch_id): str(r.batch_name) for r in batches.itertuples(index=False)} if n_total else {}
-            source_options = batch_ids + [0]
-            default_source = batch_ids[0] if batch_ids else 0
+        else:
+            if st.session_state.get("create_source_batch") not in ids:
+                st.session_state["create_source_batch"] = ids[-1]
+            source_id = st.selectbox(
+                "Copy from (source batch)",
+                options=ids,
+                format_func=lambda i: names.get(i, str(i)),
+                key="create_source_batch",
+            )
+            source_row = ordered[ordered["batch_id"] == source_id].iloc[0]
+            default_quarter = config.next_quarter(str(source_row["valuation_quarter"]))
 
-            def _source_label(value: int) -> str:
-                if value == 0:
-                    return "ODS raw inputs (current)"
-                return f"Copy of {names.get(value, '?')} (snapshot)"
+            if "new_batch_quarter" not in st.session_state:
+                st.session_state["new_batch_quarter"] = default_quarter
+            if "new_batch_round" not in st.session_state:
+                st.session_state["new_batch_round"] = 1
 
-            with st.form("create_batch_form", clear_on_submit=False, border=False):
-                name = st.text_input(
-                    "Batch name",
-                    key="create_batch_name",
-                    max_chars=100,
-                    placeholder="e.g. Batch C — Upside",
-                    help="Unique name shown in the batch selectors on pages 2, 4 and 5.",
+            col_q, col_r, col_preview = st.columns([2, 1.4, 2.4])
+            with col_q:
+                quarter_raw = st.text_input(
+                    "Valuation quarter",
+                    key="new_batch_quarter",
+                    placeholder="2027Q1",
+                    help="Format YYYYQn, e.g. 2026Q4.",
                 )
-                description = st.text_input(
-                    "Description (optional)",
-                    key="create_batch_desc",
-                    max_chars=255,
-                    placeholder="Short note about this scenario",
+            with col_r:
+                round_val = st.number_input(
+                    "Valuation round",
+                    min_value=1,
+                    max_value=999,
+                    step=1,
+                    key="new_batch_round",
                 )
-                if "create_batch_source" in st.session_state and st.session_state["create_batch_source"] not in source_options:
-                    del st.session_state["create_batch_source"]
-                if "create_batch_source" not in st.session_state:
-                    st.session_state["create_batch_source"] = default_source
-                source_choice = st.selectbox(
-                    "Copy inputs from",
-                    options=source_options,
-                    key="create_batch_source",
-                    format_func=_source_label,
-                    help="Copying from a batch takes that batch's own snapshot (including assumption edits), not the live ODS tables.",
-                )
-                submitted = st.form_submit_button("Create batch & calculate", type="primary")
-            if submitted:
-                try:
-                    batch_id, summary = services.create_batch(
-                        name,
-                        description,
-                        None if int(source_choice) == 0 else int(source_choice),
-                        trigger="Batch Administration",
-                    )
-                except services.ServiceError as exc:
-                    st.error(str(exc))
-                except Exception as exc:
-                    st.error("Could not create the batch: " + db.sanitize_error(exc))
+
+            quarter: str | None = None
+            new_name = "—"
+            validation_error: str | None = None
+            try:
+                quarter = config.normalize_quarter(quarter_raw)
+                new_name = config.make_batch_name(quarter, int(round_val))
+            except ValueError as exc:
+                validation_error = str(exc)
+            duplicate = bool(quarter) and new_name in existing_names
+
+            with col_preview:
+                st.markdown("**New batch**")
+                if validation_error:
+                    st.error(validation_error)
+                elif duplicate:
+                    st.error(f"{new_name} already exists. Choose a different quarter or round.")
                 else:
-                    st.session_state.pop("create_batch_name", None)
-                    st.session_state.pop("create_batch_desc", None)
-                    if summary.ok:
-                        ui.set_flash(
+                    st.markdown(f"### {new_name}")
+                    st.caption(f"Copied from {names.get(source_id, '')}")
+
+            if st.button(
+                "Create batch (copy & calculate)",
+                type="primary",
+                key="create_batch_btn",
+                disabled=validation_error is not None or duplicate,
+            ):
+                try:
+                    result = services.create_batch_copy(source_id, quarter, int(round_val))
+                except Exception as exc:  # noqa: BLE001 - surface DB/validation errors
+                    st.error(f"Could not create batch: {exc}")
+                else:
+                    run_result = result["run"]
+                    if run_result.status == "SUCCESS":
+                        ui_common.flash(
                             "success",
-                            f"Created '{summary.batch_name}' (Batch ID {batch_id}) from "
-                            f"{'the current ODS inputs' if int(source_choice) == 0 else 'a batch snapshot'} "
-                            f"and calculated it — {summary.n_rows_uy} UY rows and {summary.n_rows_fy} FY rows "
-                            f"({summary.lobs_processed} LOB(s) processed).",
+                            f"Created {result['batch_name']} from {result['source_batch_name']} "
+                            f"({result['data_rows']} assumption rows copied) and calculated it. "
+                            f"{run_result.message}",
                         )
                     else:
-                        ui.set_flash(
+                        ui_common.flash(
                             "warning",
-                            f"Created '{summary.batch_name}' (Batch ID {batch_id}) but the calculation did not "
-                            f"produce results: {summary.message}",
+                            f"Created {result['batch_name']} from {result['source_batch_name']}, "
+                            f"but the calculation failed: {run_result.message}",
                         )
+                    st.session_state["_next_create_source"] = result["batch_id"]
+                    st.session_state["_reset_new_batch_fields"] = True
+                    st.session_state["_reset_batch_selectors"] = True
                     st.rerun()
 
     # ------------------------------------------------------------------
-    # Delete a batch
+    # 2. Delete a batch
     # ------------------------------------------------------------------
-    with right:
-        with st.container(border=True):
-            ui.section_header(
-                "Delete a batch",
-                "Permanently removes the batch's snapshot and results. Run-log history is kept.",
+    with st.container(border=True):
+        st.subheader("2 · Delete a batch")
+        st.caption(
+            "Deletes the batch's ODS assumptions, patterns, Earned Pattern rows and DWD results. "
+            "Run log history is kept; batches created from it keep their data but lose the source link."
+        )
+        if ordered.empty:
+            st.info("There are no batches to delete.")
+        else:
+            if st.session_state.get("delete_batch_sel") not in ids:
+                st.session_state["delete_batch_sel"] = ids[-1]
+            delete_id = st.selectbox(
+                "Batch to delete",
+                options=ids,
+                format_func=lambda i: names.get(i, str(i)),
+                key="delete_batch_sel",
             )
-            if n_total == 0:
-                st.caption("There are no batches to delete.")
-            else:
-                delete_options = [int(v) for v in batches["batch_id"].tolist()]
-                if "delete_batch_select" in st.session_state and st.session_state["delete_batch_select"] not in delete_options:
-                    del st.session_state["delete_batch_select"]
-                chosen = st.selectbox(
-                    "Batch to delete",
-                    options=delete_options,
-                    key="delete_batch_select",
-                    format_func=lambda bid: names.get(int(bid), f"Batch {bid}"),
-                )
-                row = batches.loc[batches["batch_id"] == int(chosen)].iloc[0]
-                st.caption(
-                    f"Status: {_status_label(row['status'])} · "
-                    f"{int(row['n_rows_uy']):,} UY rows · {int(row['n_rows_fy']):,} FY rows · "
-                    f"{int(row['n_assumptions']):,} assumption rows"
-                )
-                confirm_key = f"delete_batch_confirm_{int(chosen)}"
-                confirm = st.checkbox(
-                    "I understand this permanently deletes the batch inputs and results.",
-                    key=confirm_key,
-                )
-                if st.button("Delete batch", key="delete_batch_btn", disabled=not confirm, width="stretch"):
-                    try:
-                        deleted_name = services.delete_batch(int(chosen))
-                    except services.ServiceError as exc:
-                        st.error(str(exc))
-                    except Exception as exc:
-                        st.error("Could not delete the batch: " + db.sanitize_error(exc))
-                    else:
-                        for key in ("delete_batch_select", confirm_key):
-                            st.session_state.pop(key, None)
-                        ui.set_flash(
-                            "success",
-                            f"Deleted batch '{deleted_name}'. Its snapshot and results were removed; run-log history was kept.",
-                        )
-                        st.rerun()
+            confirm = st.checkbox(
+                f"I confirm I want to permanently delete {names.get(delete_id, '')} and its results",
+                key=f"delete_confirm_{delete_id}",
+            )
+            if st.button("Delete batch", disabled=not confirm, key="delete_batch_btn"):
+                try:
+                    deleted = services.delete_batch(int(delete_id))
+                except Exception as exc:  # noqa: BLE001
+                    st.error(f"Could not delete batch: {exc}")
+                else:
+                    st.session_state["_reset_batch_selectors"] = True
+                    ui_common.flash("success", f"Deleted batch {deleted['batch_name']}.")
+                    st.rerun()
 
     # ------------------------------------------------------------------
-    # Current batches
+    # 3. Summary table of existing batches
     # ------------------------------------------------------------------
-    st.write("")
-    ui.section_header(
-        "Current batches",
-        "At a glance across every batch. Values reflect each batch's latest successful calculation.",
-    )
-    if n_total == 0:
-        st.info(
-            "No batches exist yet. Create one above. If the ODS inputs are empty, upload them first "
-            "on the Data Management page."
-        )
+    st.subheader("3 · Existing batches")
+    if batches.empty:
+        st.info("No batches exist yet.")
     else:
-        st.dataframe(tables.build_batch_summary_table(batches), hide_index=True, width="stretch")
-        ui.unit_note("Amounts in USD 000. 'Source' records where the batch snapshot was copied from.")
+        st.caption(
+            "Status is 'Calculated' when the latest successful calculation is newer than the "
+            "last input change; otherwise 'Pending calculation' or 'Not calculated'."
+        )
+        st.dataframe(_summary_table(batches), hide_index=True, width="stretch")

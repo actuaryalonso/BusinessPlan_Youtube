@@ -1,12 +1,12 @@
-"""Central configuration for the reinsurance business plan demo.
+"""Application configuration and shared constants.
 
-Everything tunable lives here: connection settings (read from .env), model
-conventions, naming constants and presentation labels.
+Connection settings are read from the project-level ``.env`` file, which is
+git-ignored.  Nothing in this module ever logs or returns the password.
 """
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass
+import re
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -14,130 +14,95 @@ from dotenv import load_dotenv
 ROOT_DIR = Path(__file__).resolve().parent
 load_dotenv(ROOT_DIR / ".env")
 
-
-class ConfigError(RuntimeError):
-    """Raised when required configuration is missing or invalid."""
-
-
-@dataclass(frozen=True)
-class DBConfig:
-    host: str
-    port: int
-    user: str
-    password: str
-    database: str
+# ---------------------------------------------------------------------------
+# Database connection (.env)
+# ---------------------------------------------------------------------------
+_REQUIRED_ENV_VARS = ("DB_HOST", "DB_PORT", "DB_USER", "DB_PASSWORD", "DB_NAME")
 
 
-def get_db_config() -> DBConfig:
-    """Read MySQL connection details from environment variables (.env)."""
-    missing = [
-        name
-        for name in ("DB_HOST", "DB_PORT", "DB_USER", "DB_PASSWORD", "DB_NAME")
-        if not os.environ.get(name)
-    ]
+def db_settings() -> dict[str, object]:
+    """Return MySQL connection settings, raising a clear error if incomplete."""
+    missing = [key for key in _REQUIRED_ENV_VARS if not os.getenv(key)]
     if missing:
-        raise ConfigError(
-            "Missing database configuration: " + ", ".join(missing)
-            + ". Copy .env.example to .env and fill it in."
+        raise RuntimeError(
+            "Missing database configuration in .env: " + ", ".join(missing)
         )
-    try:
-        port = int(os.environ["DB_PORT"])
-    except ValueError as exc:
-        raise ConfigError("DB_PORT must be an integer.") from exc
-    return DBConfig(
-        host=os.environ["DB_HOST"],
-        port=port,
-        user=os.environ["DB_USER"],
-        password=os.environ["DB_PASSWORD"],
-        database=os.environ["DB_NAME"],
-    )
+    return {
+        "host": os.environ["DB_HOST"],
+        "port": int(os.environ["DB_PORT"]),
+        "user": os.environ["DB_USER"],
+        "password": os.environ["DB_PASSWORD"],
+        "database": os.environ["DB_NAME"],
+    }
 
 
 # ---------------------------------------------------------------------------
-# Application identity
+# Business-plan constants
 # ---------------------------------------------------------------------------
-APP_TITLE = "Reinsurance Business Plan"
-APP_SUBTITLE = "Demo model · ODS → Python engine → DWD → ADS"
-CURRENCY_UNIT = "USD 000"
-
-# Pages are rendered by app.py in this order.
-PAGES: list[dict] = [
-    {"key": "batch_admin", "number": 1, "label": "Batch Administration",
-     "module": "page_batch_admin",
-     "subtitle": "Create, delete and monitor calculation batches."},
-    {"key": "business_plan", "number": 2, "label": "Business Plan",
-     "module": "page_business_plan",
-     "subtitle": "Update Batch B assumptions and compare them with Batch A."},
-    {"key": "data_management", "number": 3, "label": "Data Management",
-     "module": "page_data_management",
-     "subtitle": "Download templates, upload ODS inputs, run the engine and inspect the run log."},
-    {"key": "underwriting_year", "number": 4, "label": "Underwriting Year",
-     "module": "page_underwriting_year",
-     "subtitle": "Ultimate results on an underwriting-year basis and batch comparison."},
-    {"key": "financial_year", "number": 5, "label": "Financial Year",
-     "module": "page_financial_year",
-     "subtitle": "Earned results on a financial-year basis, batch comparison and UY source of profit."},
-]
-PAGE_BY_KEY = {p["key"]: p for p in PAGES}
-
-# ---------------------------------------------------------------------------
-# Model conventions
-# ---------------------------------------------------------------------------
-DEFAULT_BATCH_A = "Batch A"
-DEFAULT_BATCH_B = "Batch B"
-
-ASSUMPTION_TYPES = ("EPI", "LR", "AcqR")
-VALIDATION_ASSUMPTION_TYPES = {"EPI", "LR", "AcqR"}
-
-EARNED_PATTERN_TYPE = "Earned Pattern"
-PATTERN_TYPES = ("Written Pattern", "Earned Pattern", "Payment Pattern")
-USED_PATTERN_BASIS = "ALL"          # ri_basis used by the engine for the earned pattern
-
-# Input acceptance ranges (new-business assumptions).
-BOUNDS: dict[str, tuple[float, float | None]] = {
-    "EPI": (0.0, None),   # non-negative
-    "LR": (0.0, 2.0),
-    "AcqR": (0.0, 1.0),
-}
-PATTERN_SUM_TOLERANCE = 1e-4        # upload validation tolerance for the earned pattern sum
-ENGINE_PATTERN_TOLERANCE = 1e-6     # engine tolerance for the earned pattern sum
-QUARTERS_PER_YEAR = 4
-MIN_UY, MAX_UY = 1990, 2100
-MAX_UPLOAD_ROWS = 20000
-VALUATION_QUARTER_PATTERN = r"^\d{4}Q[1-4]$"
-
-# Run log vocabulary
-RUN_TYPE_CALC = "BATCH_CALC"
-RUN_TYPE_ODS_LOAD = "ODS_LOAD"
-RUN_TYPE_LABELS = {
-    RUN_TYPE_CALC: "Batch calculation",
-    RUN_TYPE_ODS_LOAD: "ODS input load",
+ASSUMPTION_TYPES: tuple[str, ...] = ("EPI", "LR", "AcqR")
+ASSUMPTION_TYPE_MAP: dict[str, str] = {
+    "epi": "EPI",
+    "lr": "LR",
+    "acqr": "AcqR",
 }
 
-# Batch lifecycle
-BATCH_PENDING = "PENDING"
-BATCH_RUNNING = "RUNNING"
-BATCH_READY = "READY"
-BATCH_FAILED = "FAILED"
-RUN_SUCCESS = "SUCCESS"
-RUN_FAILED = "FAILED"
-RUN_RUNNING = "RUNNING"
+EARNED_PATTERN = "Earned Pattern"
+WRITTEN_PATTERN = "Written Pattern"
+PAYMENT_PATTERN = "Payment Pattern"
+IGNORED_PATTERN_TYPES: tuple[str, ...] = (WRITTEN_PATTERN, PAYMENT_PATTERN)
+DEFAULT_RI_BASIS = "ALL"
 
-# Seed metadata key
-META_SEEDED = "seeded"
+QUARTER_REGEX = re.compile(r"^\d{4}Q[1-4]$")
 
-# Read cache
-CACHE_TTL_SECONDS = 30
+# Sheet names in the Excel upload/download template
+SHEET_INSTRUCTIONS = "Instructions"
+SHEET_LOB = "ods_lob"
+SHEET_DATA_NB = "ods_data_nb"
+SHEET_PATTERN = "ods_pattern"
 
-# Presentation labels for comparison columns
-LABEL_A = "Batch A"
-LABEL_B = "Batch B"
-LABEL_DELTA = "Delta (B−A)"
-
-# Sidebar filter definitions: (label, column)
-FILTERS = [
-    ("Region", "region"),
-    ("LOB", "lob"),
-    ("TYPE", "type"),
-    ("NATURE", "nature"),
+LOB_COLUMNS: list[str] = ["bp_code", "region", "lob", "type", "nature"]
+DATA_NB_COLUMNS: list[str] = [
+    "valuation_quarter",
+    "valuation_round",
+    "bp_code",
+    "assumption_type",
+    "uy",
+    "uq",
+    "in_value",
 ]
+PATTERN_COLUMNS: list[str] = [
+    "valuation_quarter",
+    "valuation_round",
+    "bp_code",
+    "assumption_type",
+    "ri_basis",
+    "dq",
+    "in_value",
+]
+
+
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
+def normalize_quarter(value: object) -> str:
+    """Normalise and validate a valuation quarter such as ``2026Q4``."""
+    quarter = str(value).strip().upper()
+    if not QUARTER_REGEX.fullmatch(quarter):
+        raise ValueError(
+            f"Invalid valuation quarter '{value}'. Use the format YYYYQn, e.g. 2026Q4."
+        )
+    return quarter
+
+
+def next_quarter(quarter: str) -> str:
+    """Return the quarter immediately after ``quarter`` (e.g. 2026Q4 -> 2027Q1)."""
+    quarter = normalize_quarter(quarter)
+    year, q = int(quarter[:4]), int(quarter[-1])
+    if q == 4:
+        return f"{year + 1}Q1"
+    return f"{year}Q{q + 1}"
+
+
+def make_batch_name(quarter: str, valuation_round: int) -> str:
+    """Batch label shown in the UI, e.g. ``2026Q4 R1``."""
+    return f"{normalize_quarter(quarter)} R{int(valuation_round)}"

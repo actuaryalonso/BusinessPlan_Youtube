@@ -6,7 +6,7 @@ Build a reinsurer business plan model:
 3. Streamlit as the front end.
 
 ## Architecture
-ODS (MySQL inputs) → Python engine → DWD (MySQL outputs) → ADS views (front end data support) → Streamlit
+ODS (MySQL inputs) → Python engine (calculation) → DWD (MySQL outputs) → ADS views (front end data support) → Streamlit
 
 ## Database
 
@@ -20,11 +20,11 @@ Connection info lives in .env — keep it out of git.
 
 ### Input tables:
 
-Ods_lob — all lines of business
+ods_lob — all lines of business
 
-Ods_data_nb — EPI, LR, AcqR for LOB ABAA
+ods_data_nb — EPI, LR, AcqR for LOB ABAA
 
-Ods_pattern
+ods_pattern
 1. Written Pattern (ignore for now), 
 2. Earned Pattern (applied to EPI to get Earned Premium)
 3. Payment Pattern (ignore for now)
@@ -32,22 +32,23 @@ Ods_pattern
 ## Calculations
 
 ### Python engine set up 
-1. main.py loops over each LOB; 
-2. config.py holds config; 
+1. lob.py defines the LOB class with the calculation steps ;
+2. main.py loops calculatios over each LOB;  
 3. app.py is the front-end shell with one .py per page; 
-4. lob.py defines the LOB class with the calculation steps
 
 ### Formulas:
 
 #### UY basis
-0. EPI, which is the input
-1. UL = EPI × LR
-2. UAC = EPI × AcqR
+0. EPI, which is the input, ultimate premium.
+1. UL = EPI × LR, ultiamte loss.
+2. UAC = EPI × AcqR, ultimate acquistion cost.
+3. UY Profit = EPI - UL - UAC
 
 #### FY basis
-1. GEP = EPI × Earned Pattern
-2. GIL = GEP × LR
-3. GEC = GEP × AcqR
+1. GEP = EPI × Earned Pattern, gross earned premium.
+2. GIL = GEP × LR, gorss incurred loss.
+3. GEC = GEP × AcqR, gross earned commission/acquistion cost amortised
+4. FY Profit = GEP - GIL - GEC
 
 Ignore retro recoveries, ULAE, discounting, risk margin, written premium, claim payments.
 
@@ -94,6 +95,8 @@ Use the .venv at C:\Users\actuaryalonso\Desktop\BusinessPlan\.venv.
 Don't refer other files in C:\Users\actuaryalonso\Desktop\BusinessPlan.
 
 Don't refer C:\Users\actuaryalonso\Desktop\BusinessPlan_Youtube\Design\711 Re Business Plan Demo.xlsx
+
+Ignore the git history, don't refer to the code committed previously.
 
 Document the technical design in a .md file.
 

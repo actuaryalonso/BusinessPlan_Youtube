@@ -1,331 +1,298 @@
-"""Line-of-business calculation engine.
+"""Line-of-business (LOB) calculation engine.
 
-``LOB`` owns the calculation steps for one line of business. ``main.py``
-creates one instance per LOB in the batch snapshot and asks it to calculate.
+``LOB`` owns the business-plan calculations for one LOB (``bp_code``) within one
+batch.  It is a pure calculation object: it receives ODS-shaped DataFrames from
+``main.py`` and returns DataFrames; it never talks to the database.
 
-Formulas (all monetary values in USD 000):
+Underwriting-year (UY) basis, calculated at UY x UQ:
+    0. EPI       = input, ultimate premium
+    1. UL        = EPI x LR
+    2. UAC       = EPI x AcqR
+    3. UY Profit = EPI - UL - UAC
 
-Underwriting-year (ultimate) basis, per UY/UQ cohort:
-    UL        = EPI x LR
-    UAC       = EPI x AcqR
-    UY Profit = EPI - UL - UAC
+Financial-year (FY) basis, calculated at UY x UQ x DQ:
+    1. GEP       = EPI x Earned Pattern[DQ]
+    2. GIL       = GEP x LR
+    3. GEC       = GEP x AcqR
+    4. FY Profit = GEP - GIL - GEC
 
-Financial-year (earned) basis, per cohort UY/UQ and development quarter DQ:
-    GEP       = EPI x Earned Pattern[DQ]
-    GIL       = GEP x LR
-    GEC       = GEP x AcqR
-    FY Profit = GEP - GIL - GEC
-
-The earned pattern is applied from the cohort's own quarter: DQ 1 lands in
-(UY, UQ), DQ 2 in the following calendar quarter, and so on.
+DQ is the development quarter of the Earned Pattern, with DQ = 1 corresponding
+to the underwriting quarter itself.  An amount written in (UY, UQ) is earned in
+financial year ``UY + floor((UQ - 1 + DQ - 1) / 4)``.
 """
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass, field
-from typing import Any
 
+import numpy as np
 import pandas as pd
 
-import config
-
-
-class LOBValidationError(ValueError):
-    """Raised when a LOB's inputs are not sufficient or not valid to calculate."""
+from config import ASSUMPTION_TYPE_MAP, ASSUMPTION_TYPES
 
 
 @dataclass
 class LOBResult:
-    """Output of one LOB calculation (rows are ready to persist)."""
+    """Results produced by :meth:`LOB.run`."""
 
     bp_code: str
-    uy_rows: list[dict[str, Any]] = field(default_factory=list)
-    fy_rows: list[dict[str, Any]] = field(default_factory=list)
+    uy: pd.DataFrame
+    fy: pd.DataFrame
+    warnings: list[str] = field(default_factory=list)
+
+
+def _normalise_columns(df: pd.DataFrame) -> pd.DataFrame:
+    out = df.copy()
+    out.columns = [str(c).strip().lower() for c in out.columns]
+    return out
 
 
 class LOB:
-    """Calculates ultimate and earned results for a single line of business."""
-
-    ASSUMPTION_COLUMNS = ("bp_code", "UY", "UQ", "assumption_type", "in_value")
-    PATTERN_COLUMNS = ("bp_code", "assumption_type", "ri_basis", "DQ", "in_value")
+    """One line of business and its business-plan calculation steps."""
 
     def __init__(
         self,
         bp_code: str,
-        attributes: dict[str, Any],
-        assumptions: pd.DataFrame | None = None,
-        patterns: pd.DataFrame | None = None,
+        data_nb: pd.DataFrame,
+        earned_pattern: pd.DataFrame,
+        region: str | None = None,
+        lob: str | None = None,
+        type: str | None = None,
+        nature: str | None = None,
     ) -> None:
-        self.bp_code = str(bp_code)
-        self.attributes = {
-            "region": attributes.get("region"),
-            "lob": attributes.get("lob"),
-            "type": attributes.get("type"),
-            "nature": attributes.get("nature"),
-        }
-        self.assumptions = assumptions.copy() if assumptions is not None else pd.DataFrame()
-        self.patterns = patterns.copy() if patterns is not None else pd.DataFrame()
-        self._issues: list[str] | None = None
+        self.bp_code = str(bp_code).strip().upper()
+        self.region = region
+        self.lob = lob
+        self.type = type
+        self.nature = nature
+        self.warnings: list[str] = []
+
+        self.assumptions: pd.DataFrame = self._build_assumptions(data_nb)
+        self.earned_pattern: pd.Series = self._build_earned_pattern(earned_pattern)
 
     # ------------------------------------------------------------------
-    # Validation
+    # Input preparation and validation
     # ------------------------------------------------------------------
-    def validation_issues(self) -> list[str]:
-        """Return a list of reasons the LOB cannot be calculated (empty = ok)."""
-        if self._issues is None:
-            self._issues = self._validate()
-        return list(self._issues)
+    def _build_assumptions(self, data_nb: pd.DataFrame) -> pd.DataFrame:
+        """Pivot long ``ods_data_nb`` rows into one row per (uy, uq)."""
+        if data_nb is None or len(data_nb) == 0:
+            raise ValueError(f"LOB {self.bp_code}: no assumption rows in ods_data_nb.")
 
-    @property
-    def is_calculable(self) -> bool:
-        return not self.validation_issues()
-
-    def validate_or_raise(self) -> None:
-        issues = self.validation_issues()
-        if issues:
-            raise LOBValidationError("; ".join(issues))
-
-    def _validate(self) -> list[str]:
-        issues: list[str] = []
-        grid = self._extract_grid(issues)
-        if grid is None:
-            return issues
-
-        # New-business assumption bounds.
-        for _, row in grid.iterrows():
-            label = f"{int(row['UY'])}Q{int(row['UQ'])}"
-            for measure in config.ASSUMPTION_TYPES:
-                value = float(row[measure])
-                if not math.isfinite(value):
-                    issues.append(f"{label} {measure} is not a finite number")
-                    continue
-                low, high = config.BOUNDS[measure]
-                if value < low or (high is not None and value > high):
-                    if high is None:
-                        issues.append(f"{label} {measure} must be >= {low:g}")
-                    else:
-                        issues.append(f"{label} {measure} must be between {low:g} and {high:g}")
-            if len(issues) >= 8:
-                break
-
-        # Earned pattern validation.
-        try:
-            pattern = self._earned_pattern_series()
-        except LOBValidationError as exc:
-            issues.append(str(exc))
-            return issues
-        if pattern is None or pattern.empty:
-            issues.append(
-                f"missing {config.EARNED_PATTERN_TYPE} "
-                f"(ri_basis = '{config.USED_PATTERN_BASIS}')"
+        df = _normalise_columns(data_nb)
+        required = {"assumption_type", "uy", "uq", "in_value"}
+        missing = required - set(df.columns)
+        if missing:
+            raise ValueError(
+                f"LOB {self.bp_code}: data_nb is missing column(s): {', '.join(sorted(missing))}."
             )
-            return issues
-        if pattern["DQ"].duplicated().any():
-            issues.append("duplicate DQ values in Earned Pattern")
-        if (pattern["DQ"] <= 0).any():
-            issues.append("Earned Pattern DQ values must be positive integers")
-        if not all(math.isfinite(float(v)) for v in pattern["in_value"]):
-            issues.append("Earned Pattern contains non-finite values")
-        elif (pattern["in_value"] < 0).any():
-            issues.append("Earned Pattern factors must be non-negative")
-        total = float(pattern["in_value"].sum())
-        if abs(total - 1.0) > config.ENGINE_PATTERN_TOLERANCE:
-            issues.append(
-                f"Earned Pattern sums to {total:.6f} (must equal 1.0 so that "
-                "ultimate and earned results reconcile)"
+
+        df = df[["assumption_type", "uy", "uq", "in_value"]].copy()
+
+        raw_type = df["assumption_type"].astype(str).str.strip()
+        canonical = raw_type.str.lower().map(ASSUMPTION_TYPE_MAP)
+        unknown = sorted(set(raw_type[canonical.isna()]))
+        if unknown:
+            raise ValueError(
+                f"LOB {self.bp_code}: unknown assumption_type value(s): {', '.join(unknown)}. "
+                f"Expected {', '.join(ASSUMPTION_TYPES)}."
             )
-        return issues
+        df["assumption_type"] = canonical
 
-    def _extract_grid(self, issues: list[str]) -> pd.DataFrame | None:
-        """Validate the raw assumptions and pivot them into one row per UY/UQ."""
-        if self.assumptions is None or self.assumptions.empty:
-            issues.append("no new-business assumptions (EPI / LR / AcqR)")
-            return None
-        missing_cols = [c for c in self.ASSUMPTION_COLUMNS if c not in self.assumptions.columns]
-        if missing_cols:
-            issues.append("assumption data is missing columns: " + ", ".join(missing_cols))
-            return None
+        for col in ("uy", "uq", "in_value"):
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+        if df[["uy", "uq", "in_value"]].isna().any().any():
+            raise ValueError(
+                f"LOB {self.bp_code}: UY, UQ and in_value must be numeric and non-blank."
+            )
+        if not np.isfinite(df["in_value"].to_numpy(dtype=float)).all():
+            raise ValueError(f"LOB {self.bp_code}: in_value must be finite.")
+        if ((df["uy"] % 1) != 0).any() or ((df["uq"] % 1) != 0).any():
+            raise ValueError(f"LOB {self.bp_code}: UY and UQ must be whole numbers.")
+        df["uy"] = df["uy"].astype(int)
+        df["uq"] = df["uq"].astype(int)
+        if (df["uy"] <= 0).any():
+            raise ValueError(f"LOB {self.bp_code}: UY must be positive.")
+        if ((df["uq"] < 1) | (df["uq"] > 4)).any():
+            raise ValueError(f"LOB {self.bp_code}: UQ must be between 1 and 4.")
 
-        df = self.assumptions.loc[
-            self.assumptions["assumption_type"].isin(config.ASSUMPTION_TYPES)
-        ].copy()
-        if df.empty:
-            issues.append("no new-business assumptions (EPI / LR / AcqR)")
-            return None
+        duplicated = df.duplicated(["assumption_type", "uy", "uq"], keep=False)
+        if duplicated.any():
+            sample = (
+                df.loc[duplicated, ["assumption_type", "uy", "uq"]]
+                .drop_duplicates()
+                .head(3)
+                .to_dict("records")
+            )
+            raise ValueError(
+                f"LOB {self.bp_code}: duplicate assumption rows for {sample}."
+            )
 
-        try:
-            df["UY"] = df["UY"].astype(int)
-            df["UQ"] = df["UQ"].astype(int)
-            df["in_value"] = df["in_value"].astype(float)
-        except (TypeError, ValueError):
-            issues.append("assumption data contains non-numeric values")
-            return None
+        wide = df.pivot(index=["uy", "uq"], columns="assumption_type", values="in_value")
+        missing_types = [t for t in ASSUMPTION_TYPES if t not in wide.columns]
+        if missing_types:
+            raise ValueError(
+                f"LOB {self.bp_code}: missing assumption type(s): {', '.join(missing_types)}. "
+                "Every (UY, UQ) needs EPI, LR and AcqR."
+            )
 
-        unknown_types = sorted(
-            set(self.assumptions["assumption_type"].dropna().astype(str))
-            - set(config.ASSUMPTION_TYPES)
+        wide = wide[list(ASSUMPTION_TYPES)].rename(
+            columns={"EPI": "epi", "LR": "lr", "AcqR": "acq_r"}
         )
-        if unknown_types:
-            issues.append(
-                "unsupported assumption type(s) for new business: " + ", ".join(unknown_types)
-            )
-
-        bad_uq = df.loc[~df["UQ"].isin(range(1, config.QUARTERS_PER_YEAR + 1))]
-        if not bad_uq.empty:
-            issues.append("UQ must be between 1 and 4")
-        bad_uy = df.loc[(df["UY"] < config.MIN_UY) | (df["UY"] > config.MAX_UY)]
-        if not bad_uy.empty:
-            issues.append(f"UY must be between {config.MIN_UY} and {config.MAX_UY}")
-        if df.duplicated(subset=["UY", "UQ", "assumption_type"]).any():
-            issues.append("duplicate UY/UQ/assumption_type rows")
-        if issues:
-            return None
-
-        grid = (
-            df.pivot(index=["UY", "UQ"], columns="assumption_type", values="in_value")
-            .reset_index()
-            .sort_values(["UY", "UQ"])
-            .reset_index(drop=True)
-        )
-        for measure in config.ASSUMPTION_TYPES:
-            if measure not in grid.columns:
-                issues.append(f"missing {measure} assumptions")
-        if issues:
-            return None
-
-        # Every cohort quarter must carry EPI, LR and AcqR.
-        incomplete = grid[list(config.ASSUMPTION_TYPES)].isna().any(axis=1)
-        if incomplete.any():
-            first = grid.loc[incomplete].iloc[0]
-            missing = [m for m in config.ASSUMPTION_TYPES if pd.isna(first[m])]
-            issues.append(
-                f"incomplete EPI / LR / AcqR grid for {int(first['UY'])}Q{int(first['UQ'])} "
-                f"(missing {', '.join(missing)})"
-            )
-            return None
-        grid = grid[["UY", "UQ", *config.ASSUMPTION_TYPES]].copy()
-        return grid
-
-    def _earned_pattern_series(self) -> pd.DataFrame | None:
-        """Return Earned Pattern rows for this LOB on the supported basis."""
-        if self.patterns is None or self.patterns.empty:
-            return None
-        missing_cols = [c for c in self.PATTERN_COLUMNS if c not in self.patterns.columns]
-        if missing_cols:
-            raise LOBValidationError(
-                "pattern data is missing columns: " + ", ".join(missing_cols)
-            )
-        mask = (
-            (self.patterns["assumption_type"].astype(str) == config.EARNED_PATTERN_TYPE)
-            & (self.patterns["ri_basis"].astype(str) == config.USED_PATTERN_BASIS)
-        )
-        subset = self.patterns.loc[mask, ["DQ", "in_value"]].copy()
-        if subset.empty:
-            return subset
-        try:
-            subset["DQ"] = subset["DQ"].astype(int)
-            subset["in_value"] = subset["in_value"].astype(float)
-        except (TypeError, ValueError) as exc:
-            raise LOBValidationError("Earned Pattern contains non-numeric values") from exc
-        return subset.sort_values("DQ").reset_index(drop=True)
-
-    # ------------------------------------------------------------------
-    # Calculation steps
-    # ------------------------------------------------------------------
-    def calculate(self) -> LOBResult:
-        """Run all calculation steps for this LOB."""
-        self.validate_or_raise()
-        grid = self._pivot_assumptions()
-        pattern = self._earned_pattern_series()
-        assert pattern is not None  # guaranteed by validation
-        pattern = pattern.loc[pattern["in_value"] != 0.0].sort_values("DQ")
-
-        uy_rows = self._calculate_uy(grid)
-        fy_rows = self._calculate_fy(grid, pattern)
-        return LOBResult(bp_code=self.bp_code, uy_rows=uy_rows, fy_rows=fy_rows)
-
-    def _pivot_assumptions(self) -> pd.DataFrame:
-        """Step 1 - shape new-business assumptions as one row per UY/UQ cohort."""
-        df = self.assumptions.loc[
-            self.assumptions["assumption_type"].isin(config.ASSUMPTION_TYPES)
-        ].copy()
-        df["UY"] = df["UY"].astype(int)
-        df["UQ"] = df["UQ"].astype(int)
-        df["in_value"] = df["in_value"].astype(float)
-        grid = (
-            df.pivot(index=["UY", "UQ"], columns="assumption_type", values="in_value")
-            .reset_index()
-            .sort_values(["UY", "UQ"])
-            .reset_index(drop=True)
-        )
-        return grid[["UY", "UQ", *config.ASSUMPTION_TYPES]]
-
-    def _calculate_uy(self, grid: pd.DataFrame) -> list[dict[str, Any]]:
-        """Step 2 - UY-basis ultimates: EPI, LR, AcqR, UL, EAC (UAC), UY Profit."""
-        rows: list[dict[str, Any]] = []
-        for rec in grid.itertuples(index=False):
-            epi = float(rec.EPI)
-            lr = float(rec.LR)
-            acq_r = float(rec.AcqR)
-            ul = epi * lr
-            uac = epi * acq_r
-            uy_profit = epi - ul - uac
-            rows.append(
-                {
-                    "bp_code": self.bp_code,
-                    **self.attributes,
-                    "UY": int(rec.UY),
-                    "UQ": int(rec.UQ),
-                    "epi": epi,
-                    "lr": lr,
-                    "acq_r": acq_r,
-                    "ul": ul,
-                    "uac": uac,
-                    "uy_profit": uy_profit,
-                }
-            )
-        return rows
-
-    def _calculate_fy(self, grid: pd.DataFrame, pattern: pd.DataFrame) -> list[dict[str, Any]]:
-        """Step 3 - spread each cohort by the Earned Pattern into calendar quarters."""
-        rows: list[dict[str, Any]] = []
-        pattern_points = [(int(dq), float(factor)) for dq, factor in zip(pattern["DQ"], pattern["in_value"])]
-        for rec in grid.itertuples(index=False):
-            epi = float(rec.EPI)
-            lr = float(rec.LR)
-            acq_r = float(rec.AcqR)
-            for dq, factor in pattern_points:
-                fy_year, fy_q = self.calendar_quarter(int(rec.UY), int(rec.UQ), dq)
-                gep = epi * factor
-                gec = gep * acq_r
-                gil = gep * lr
-                fy_profit = gep - gil - gec
-                rows.append(
-                    {
-                        "bp_code": self.bp_code,
-                        **self.attributes,
-                        "UY": int(rec.UY),
-                        "UQ": int(rec.UQ),
-                        "dq": dq,
-                        "fy_year": fy_year,
-                        "fy_q": fy_q,
-                        "fy_quarter": f"{fy_year}Q{fy_q}",
-                        "epi": epi,
-                        "lr": lr,
-                        "acq_r": acq_r,
-                        "earn_factor": factor,
-                        "gep": gep,
-                        "gec": gec,
-                        "gil": gil,
-                        "fy_profit": fy_profit,
-                    }
+        for col, label in (("epi", "EPI"), ("lr", "LR"), ("acq_r", "AcqR")):
+            negative = wide[col] < 0
+            if negative.any():
+                sample = wide.index[negative].tolist()[:3]
+                raise ValueError(
+                    f"LOB {self.bp_code}: {label} must be non-negative (check {sample})."
                 )
-        rows.sort(key=lambda r: (r["fy_year"], r["fy_q"], r["UY"], r["UQ"], r["dq"]))
-        return rows
+
+        wide = wide.astype(float).sort_index()
+        wide.columns.name = None
+        wide.index = pd.MultiIndex.from_tuples(
+            [(int(uy), int(uq)) for uy, uq in wide.index], names=["uy", "uq"]
+        )
+        if wide.isna().any().any():
+            raise ValueError(
+                f"LOB {self.bp_code}: every (UY, UQ) must have EPI, LR and AcqR."
+            )
+        return wide
+
+    def _build_earned_pattern(self, earned_pattern: pd.DataFrame) -> pd.Series:
+        """Validate the Earned Pattern and return a sorted Series indexed by DQ."""
+        if earned_pattern is None or len(earned_pattern) == 0:
+            raise ValueError(f"LOB {self.bp_code}: Earned Pattern has no rows.")
+
+        df = _normalise_columns(earned_pattern)
+        required = {"dq", "in_value"}
+        missing = required - set(df.columns)
+        if missing:
+            raise ValueError(
+                f"LOB {self.bp_code}: earned_pattern is missing column(s): "
+                f"{', '.join(sorted(missing))}."
+            )
+
+        df = df[["dq", "in_value"]].copy()
+        for col in ("dq", "in_value"):
+            df[col] = pd.to_numeric(df[col], errors="coerce")
+        if df.isna().any().any() or not np.isfinite(df["in_value"].to_numpy(dtype=float)).all():
+            raise ValueError(
+                f"LOB {self.bp_code}: Earned Pattern DQ and in_value must be numeric and non-blank."
+            )
+        if ((df["dq"] % 1) != 0).any():
+            raise ValueError(f"LOB {self.bp_code}: Earned Pattern DQ must be whole numbers.")
+        df["dq"] = df["dq"].astype(int)
+        if (df["dq"] < 1).any():
+            raise ValueError(f"LOB {self.bp_code}: Earned Pattern DQ must be >= 1.")
+        if (df["in_value"] < 0).any():
+            raise ValueError(f"LOB {self.bp_code}: Earned Pattern weights must be non-negative.")
+
+        duplicated = df["dq"].duplicated(keep=False)
+        if duplicated.any():
+            sample = sorted(df.loc[duplicated, "dq"].unique().tolist())[:5]
+            raise ValueError(
+                f"LOB {self.bp_code}: duplicate Earned Pattern DQ(s): {sample}."
+            )
+
+        series = df.set_index("dq")["in_value"].astype(float).sort_index()
+        series.name = "earned_pattern"
+
+        if (series == 0).all():
+            raise ValueError(f"LOB {self.bp_code}: Earned Pattern has no non-zero weights.")
+
+        total = float(series.sum())
+        if abs(total - 1.0) > 1e-6:
+            self.warnings.append(
+                f"{self.bp_code}: Earned Pattern sums to {total:.6f} (expected 1.0)."
+            )
+        return series
+
+    # ------------------------------------------------------------------
+    # Underwriting-year basis
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _calc_ultimate_loss(epi: pd.Series, lr: pd.Series) -> pd.Series:
+        """UL = EPI x LR."""
+        return epi * lr
 
     @staticmethod
-    def calendar_quarter(UY: int, UQ: int, dq: int) -> tuple[int, int]:
-        """Calendar (year, quarter) reached ``dq`` development quarters after UY/UQ."""
-        start = UY * config.QUARTERS_PER_YEAR + (UQ - 1)
-        fy_year, fy_q0 = divmod(start + (dq - 1), config.QUARTERS_PER_YEAR)
-        return int(fy_year), int(fy_q0 + 1)
+    def _calc_ultimate_acquisition_cost(epi: pd.Series, acq_r: pd.Series) -> pd.Series:
+        """UAC = EPI x AcqR."""
+        return epi * acq_r
+
+    @staticmethod
+    def _calc_uy_profit(epi: pd.Series, ul: pd.Series, uac: pd.Series) -> pd.Series:
+        """UY Profit = EPI - UL - UAC."""
+        return epi - ul - uac
+
+    def calc_uy_basis(self) -> pd.DataFrame:
+        """Calculate UY-basis results at (uy, uq) grain."""
+        df = self.assumptions.reset_index()
+        df.insert(0, "bp_code", self.bp_code)
+
+        df["ul"] = self._calc_ultimate_loss(df["epi"], df["lr"])
+        df["uac"] = self._calc_ultimate_acquisition_cost(df["epi"], df["acq_r"])
+        df["uy_profit"] = self._calc_uy_profit(df["epi"], df["ul"], df["uac"])
+
+        columns = [
+            "bp_code", "uy", "uq", "epi", "lr", "acq_r", "ul", "uac", "uy_profit",
+        ]
+        return df[columns].sort_values(["uy", "uq"]).reset_index(drop=True)
+
+    # ------------------------------------------------------------------
+    # Financial-year basis
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _calc_gross_earned_premium(epi: pd.Series, earned_pattern: pd.Series) -> pd.Series:
+        """GEP = EPI x Earned Pattern."""
+        return epi * earned_pattern
+
+    @staticmethod
+    def _calc_gross_incurred_loss(gep: pd.Series, lr: pd.Series) -> pd.Series:
+        """GIL = GEP x LR."""
+        return gep * lr
+
+    @staticmethod
+    def _calc_gross_earned_commission(gep: pd.Series, acq_r: pd.Series) -> pd.Series:
+        """GEC = GEP x AcqR."""
+        return gep * acq_r
+
+    @staticmethod
+    def _calc_fy_profit(gep: pd.Series, gil: pd.Series, gec: pd.Series) -> pd.Series:
+        """FY Profit = GEP - GIL - GEC."""
+        return gep - gil - gec
+
+    def calc_fy_basis(self) -> pd.DataFrame:
+        """Calculate FY-basis results at (uy, uq, dq) grain for non-zero pattern weights."""
+        assumptions = self.assumptions.reset_index()
+        pattern = self.earned_pattern.rename("earned_pattern").reset_index()
+        pattern = pattern[pattern["earned_pattern"] != 0]
+
+        # Cross join every underwriting quarter with every non-zero development quarter.
+        df = assumptions.merge(pattern, how="cross")
+        df.insert(0, "bp_code", self.bp_code)
+
+        # DQ 1 = underwriting quarter; four quarters per financial year.
+        df["fy"] = df["uy"] + (df["uq"] - 1 + df["dq"] - 1) // 4
+
+        df["gep"] = self._calc_gross_earned_premium(df["epi"], df["earned_pattern"])
+        df["gil"] = self._calc_gross_incurred_loss(df["gep"], df["lr"])
+        df["gec"] = self._calc_gross_earned_commission(df["gep"], df["acq_r"])
+        df["fy_profit"] = self._calc_fy_profit(df["gep"], df["gil"], df["gec"])
+
+        columns = [
+            "bp_code", "uy", "uq", "fy", "dq", "epi", "lr", "acq_r",
+            "earned_pattern", "gep", "gil", "gec", "fy_profit",
+        ]
+        return (
+            df[columns]
+            .sort_values(["uy", "uq", "dq"])
+            .reset_index(drop=True)
+        )
+
+    # ------------------------------------------------------------------
+    # Orchestration
+    # ------------------------------------------------------------------
+    def run(self) -> LOBResult:
+        """Run both bases and return the LOB's results."""
+        uy = self.calc_uy_basis()
+        fy = self.calc_fy_basis()
+        return LOBResult(bp_code=self.bp_code, uy=uy, fy=fy, warnings=list(self.warnings))

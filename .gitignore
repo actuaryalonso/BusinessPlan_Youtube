@@ -1,16 +1,17 @@
-# Secrets — never commit real connection details
+# Local secrets (database connection) — never commit
 .env
 .streamlit/secrets.toml
 
 # Python
-.venv/
-venv/
 __pycache__/
 *.py[cod]
 *.egg-info/
 .pytest_cache/
+.venv/
+venv/
 
-# Tooling / OS
+# OS / Office temp files
 .DS_Store
 Thumbs.db
-*.log
+~$*
+*.tmp

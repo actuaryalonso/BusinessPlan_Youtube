@@ -1,261 +1,424 @@
 """Calculation engine entry point.
 
-``calculate_snapshot`` loops over every LOB in a batch snapshot, instantiates
-one :class:`lob.LOB` per line of business and collects the UY/FY result rows.
-``run_batch_calculation`` wraps that in persistence + run logging, and the
-same file doubles as a command-line runner::
+``main.py`` loops the calculations over each LOB in a batch and writes the
+results to the DWD tables ``dwd_uy_result`` and ``dwd_fy_result``.  Every run
+(including failures) is recorded in ``dwd_run_log``.
 
-    python main.py                 # recalculate every batch
-    python main.py --batch "Batch B"
-    python main.py --batch 2
+The Streamlit app imports :func:`run_batch` and :func:`run_all_batches`; the
+module can also be used from the command line:
+
+    python main.py                  # calculate every batch
+    python main.py --batch-id 1     # calculate one batch
+    python main.py --init-db        # create tables / views only
 """
 from __future__ import annotations
 
 import argparse
 import sys
-import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
 import pandas as pd
+from sqlalchemy import text
 
-import config
 import db
-from lob import LOB, LOBValidationError
+from lob import LOB
+
+RUN_TYPE_CALC = "CALC"
+MESSAGE_MAX_LEN = 1000
+
+_INSERT_UY_SQL = """
+INSERT INTO dwd_uy_result
+    (batch_id, bp_code, uy, uq, epi, lr, acq_r, ul, uac, uy_profit)
+VALUES
+    (:batch_id, :bp_code, :uy, :uq, :epi, :lr, :acq_r, :ul, :uac, :uy_profit)
+"""
+
+_INSERT_FY_SQL = """
+INSERT INTO dwd_fy_result
+    (batch_id, bp_code, uy, uq, fy, dq, epi, lr, acq_r, earned_pattern,
+     gep, gil, gec, fy_profit)
+VALUES
+    (:batch_id, :bp_code, :uy, :uq, :fy, :dq, :epi, :lr, :acq_r, :earned_pattern,
+     :gep, :gil, :gec, :fy_profit)
+"""
 
 
 @dataclass
-class CalculationOutcome:
-    """In-memory result of calculating one batch snapshot."""
+class RunResult:
+    """Outcome of one calculation run."""
 
-    uy_rows: list[dict[str, Any]] = field(default_factory=list)
-    fy_rows: list[dict[str, Any]] = field(default_factory=list)
+    run_id: int | None
+    batch_id: int
+    batch_name: str
+    status: str  # SUCCESS or FAILED
     lobs_processed: int = 0
-    lobs_skipped: int = 0
+    uy_rows: int = 0
+    fy_rows: int = 0
+    rows_written: int = 0
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
     message: str = ""
 
     @property
-    def ok(self) -> bool:
-        return self.lobs_processed > 0
+    def duration_s(self) -> float | None:
+        if self.started_at is None or self.finished_at is None:
+            return None
+        return (self.finished_at - self.started_at).total_seconds()
 
 
-@dataclass
-class BatchRunSummary:
-    """Result of one persisted batch calculation (also written to the run log)."""
-
-    batch_id: int
-    batch_name: str
-    status: str
-    run_id: int | None
-    ok: bool
-    lobs_processed: int
-    lobs_skipped: int
-    n_rows_uy: int
-    n_rows_fy: int
-    duration_ms: int
-    message: str
-    started_at: datetime
-    finished_at: datetime
+def _truncate(message: str) -> str:
+    return message if len(message) <= MESSAGE_MAX_LEN else message[: MESSAGE_MAX_LEN - 3] + "..."
 
 
-def _short_list(items: list[str], max_items: int = 8) -> str:
-    if len(items) <= max_items:
-        return ", ".join(items)
-    return ", ".join(items[:max_items]) + f", … (+{len(items) - max_items} more)"
+def _fetch_batch(batch_id: int) -> dict[str, Any]:
+    batch = db.read_sql(
+        """
+        SELECT batch_id, batch_name, valuation_quarter, valuation_round
+        FROM ods_batch
+        WHERE batch_id = :batch_id
+        """,
+        {"batch_id": batch_id},
+    )
+    if batch.empty:
+        raise ValueError(f"Batch {batch_id} does not exist.")
+    row = batch.iloc[0]
+    return {
+        "batch_id": int(row["batch_id"]),
+        "batch_name": str(row["batch_name"]),
+        "valuation_quarter": str(row["valuation_quarter"]),
+        "valuation_round": int(row["valuation_round"]),
+    }
 
 
-def calculate_snapshot(
-    lobs: pd.DataFrame,
-    assumptions: pd.DataFrame,
-    patterns: pd.DataFrame,
-) -> CalculationOutcome:
-    """Loop over the LOB master and calculate each LOB from snapshot inputs."""
-    outcome = CalculationOutcome()
-    if lobs is None or lobs.empty:
-        outcome.message = "Batch snapshot contains no LOB master rows."
-        return outcome
+def _calculate_batch(
+    quarter: str, valuation_round: int
+) -> tuple[pd.DataFrame, pd.DataFrame, list[str], list[str]]:
+    """Calculate every LOB present in a batch's ODS inputs.
 
-    nb_groups: dict[str, pd.DataFrame] = {}
-    if assumptions is not None and not assumptions.empty:
-        nb_groups = {str(code): grp for code, grp in assumptions.groupby("bp_code", sort=False)}
-    pattern_groups: dict[str, pd.DataFrame] = {}
-    if patterns is not None and not patterns.empty:
-        pattern_groups = {str(code): grp for code, grp in patterns.groupby("bp_code", sort=False)}
+    Returns ``(uy_df, fy_df, lob_codes, warnings)``.
+    """
+    params = {"q": quarter, "r": valuation_round}
 
-    no_data: list[str] = []
-    invalid: list[str] = []
+    data = db.read_sql(
+        """
+        SELECT bp_code, assumption_type, UY AS uy, UQ AS uq, in_value
+        FROM ods_data_nb
+        WHERE valuation_quarter = :q AND valuation_round = :r
+        ORDER BY bp_code, UY, UQ, assumption_type
+        """,
+        params,
+    )
+    if data.empty:
+        raise ValueError(
+            f"Batch {quarter} R{valuation_round} has no input rows in ods_data_nb."
+        )
+    if data["bp_code"].isna().any() or (
+        data["bp_code"].astype(str).str.strip() == ""
+    ).any():
+        raise ValueError("ods_data_nb contains rows with a blank bp_code.")
 
-    for rec in lobs.itertuples(index=False):
-        bp_code = str(rec.bp_code)
-        attributes = {
-            "region": rec.region,
-            "lob": rec.lob,
-            "type": rec.type,
-            "nature": rec.nature,
+    pattern = db.read_sql(
+        """
+        SELECT bp_code, DQ AS dq, in_value
+        FROM ods_pattern
+        WHERE valuation_quarter = :q
+          AND valuation_round = :r
+          AND LOWER(TRIM(assumption_type)) = 'earned pattern'
+        ORDER BY bp_code, DQ
+        """,
+        params,
+    )
+    if pattern.empty:
+        raise ValueError(
+            f"Batch {quarter} R{valuation_round} has no Earned Pattern rows in ods_pattern."
+        )
+    if pattern["bp_code"].isna().any():
+        raise ValueError("ods_pattern contains Earned Pattern rows with a blank bp_code.")
+
+    lobs = db.read_sql(
+        """
+        SELECT bp_code, region, lob, `type` AS `type`, nature
+        FROM ads_lob_dim
+        """
+    )
+    lob_master: dict[str, dict[str, Any]] = {}
+    for _, row in lobs.iterrows():
+        code = str(row["bp_code"]).strip().upper()
+        lob_master[code] = {
+            "region": row["region"],
+            "lob": row["lob"],
+            "type": row["type"],
+            "nature": row["nature"],
         }
+
+    data = data.copy()
+    data["bp_code"] = data["bp_code"].astype(str).str.strip().str.upper()
+    pattern = pattern.copy()
+    pattern["bp_code"] = pattern["bp_code"].astype(str).str.strip().str.upper()
+
+    bp_codes = sorted(data["bp_code"].unique().tolist())
+    unknown = [bp for bp in bp_codes if bp not in lob_master]
+    if unknown:
+        raise ValueError(
+            "LOB code(s) not found in ods_lob: " + ", ".join(unknown) + "."
+        )
+
+    uy_parts: list[pd.DataFrame] = []
+    fy_parts: list[pd.DataFrame] = []
+    warnings: list[str] = []
+
+    for bp_code in bp_codes:
+        info = lob_master[bp_code]
         lob = LOB(
             bp_code=bp_code,
-            attributes=attributes,
-            assumptions=nb_groups.get(bp_code),
-            patterns=pattern_groups.get(bp_code),
+            data_nb=data[data["bp_code"] == bp_code],
+            earned_pattern=pattern[pattern["bp_code"] == bp_code],
+            region=info["region"],
+            lob=info["lob"],
+            type=info["type"],
+            nature=info["nature"],
         )
-        try:
-            issues = lob.validation_issues()
-            if issues:
-                outcome.lobs_skipped += 1
-                if issues[0].startswith("no new-business assumptions"):
-                    no_data.append(bp_code)
-                else:
-                    invalid.append(f"{bp_code} ({'; '.join(issues[:2])})")
-                continue
-            result = lob.calculate()
-        except LOBValidationError as exc:
-            outcome.lobs_skipped += 1
-            invalid.append(f"{bp_code} ({exc})")
-            continue
-        except Exception as exc:  # defensive: one bad LOB must not stop the batch
-            outcome.lobs_skipped += 1
-            invalid.append(f"{bp_code} ({type(exc).__name__}: {exc})")
-            continue
+        result = lob.run()
+        if result.fy.empty:
+            raise ValueError(f"LOB {bp_code}: FY calculation produced no rows.")
+        uy_parts.append(result.uy)
+        fy_parts.append(result.fy)
+        warnings.extend(result.warnings)
 
-        outcome.lobs_processed += 1
-        outcome.uy_rows.extend(result.uy_rows)
-        outcome.fy_rows.extend(result.fy_rows)
-
-    total = len(lobs)
-    parts = [f"Calculated {outcome.lobs_processed} of {total} LOBs."]
-    if no_data:
-        parts.append(f"No new-business assumptions ({len(no_data)}): {_short_list(no_data)}.")
-    if invalid:
-        parts.append("Skipped with issues: " + "; ".join(invalid[:4]))
-        if len(invalid) > 4:
-            parts.append(f"… (+{len(invalid) - 4} more)")
-    if not outcome.ok:
-        parts.append("No LOB produced results; check inputs or create a batch from populated ODS data.")
-    outcome.message = " ".join(parts)
-    return outcome
+    uy_df = pd.concat(uy_parts, ignore_index=True)
+    fy_df = pd.concat(fy_parts, ignore_index=True)
+    return uy_df, fy_df, bp_codes, warnings
 
 
-def run_batch_calculation(batch_id: int, trigger: str = "Manual") -> BatchRunSummary:
-    """Clear, calculate and persist results for one batch, then write a run-log row."""
-    batch = db.get_batch(batch_id)
-    if batch is None:
-        raise ValueError(f"Batch {batch_id} does not exist.")
-    batch_name = batch["batch_name"]
+def _uy_records(batch_id: int, df: pd.DataFrame) -> list[dict[str, Any]]:
+    return [
+        {
+            "batch_id": int(batch_id),
+            "bp_code": str(r.bp_code),
+            "uy": int(r.uy),
+            "uq": int(r.uq),
+            "epi": float(r.epi),
+            "lr": float(r.lr),
+            "acq_r": float(r.acq_r),
+            "ul": float(r.ul),
+            "uac": float(r.uac),
+            "uy_profit": float(r.uy_profit),
+        }
+        for r in df.itertuples(index=False)
+    ]
 
-    started_at = datetime.now()
-    t0 = time.perf_counter()
-    status = config.RUN_FAILED
-    processed = skipped = n_uy = n_fy = 0
+
+def _fy_records(batch_id: int, df: pd.DataFrame) -> list[dict[str, Any]]:
+    return [
+        {
+            "batch_id": int(batch_id),
+            "bp_code": str(r.bp_code),
+            "uy": int(r.uy),
+            "uq": int(r.uq),
+            "fy": int(r.fy),
+            "dq": int(r.dq),
+            "epi": float(r.epi),
+            "lr": float(r.lr),
+            "acq_r": float(r.acq_r),
+            "earned_pattern": float(r.earned_pattern),
+            "gep": float(r.gep),
+            "gil": float(r.gil),
+            "gec": float(r.gec),
+            "fy_profit": float(r.fy_profit),
+        }
+        for r in df.itertuples(index=False)
+    ]
+
+
+def _read_log_times(run_id: int) -> tuple[datetime | None, datetime | None]:
+    log = db.read_sql(
+        "SELECT started_at, finished_at FROM dwd_run_log WHERE run_id = :run_id",
+        {"run_id": run_id},
+    )
+    if log.empty:
+        return None, None
+    started = log.iloc[0]["started_at"]
+    finished = log.iloc[0]["finished_at"]
+    return (
+        started.to_pydatetime() if pd.notna(started) else None,
+        finished.to_pydatetime() if pd.notna(finished) else None,
+    )
+
+
+def run_batch(batch_id: int) -> RunResult:
+    """Calculate one batch, overwrite its DWD results and write a run log entry.
+
+    Calculation errors are caught, logged as FAILED and returned in the
+    :class:`RunResult`; they do not raise.  An unknown ``batch_id`` raises
+    ``ValueError``.
+    """
+    batch = _fetch_batch(batch_id)
+
+    with db.get_engine().begin() as conn:
+        res = conn.execute(
+            text(
+                """
+                INSERT INTO dwd_run_log
+                    (batch_id, batch_name, run_type, status, started_at)
+                VALUES
+                    (:batch_id, :batch_name, :run_type, 'RUNNING', NOW(3))
+                """
+            ),
+            {
+                "batch_id": batch["batch_id"],
+                "batch_name": batch["batch_name"],
+                "run_type": RUN_TYPE_CALC,
+            },
+        )
+        run_id = int(res.lastrowid)
+
+    status = "FAILED"
+    lobs_processed = 0
+    uy_rows = 0
+    fy_rows = 0
     message = ""
 
     try:
-        db.set_batch_status(batch_id, config.BATCH_RUNNING)
-        db.clear_batch_results(batch_id)
-        snapshot = db.load_snapshot(batch_id)
-        outcome = calculate_snapshot(snapshot["lobs"], snapshot["nb"], snapshot["patterns"])
-        processed = outcome.lobs_processed
-        skipped = outcome.lobs_skipped
-        message = outcome.message
-        if outcome.ok:
-            db.insert_batch_results(batch_id, outcome.uy_rows, outcome.fy_rows)
-            n_uy, n_fy = len(outcome.uy_rows), len(outcome.fy_rows)
-            db.set_batch_status(batch_id, config.BATCH_READY)
-            status = config.RUN_SUCCESS
-        else:
-            db.set_batch_status(batch_id, config.BATCH_FAILED)
-            status = config.RUN_FAILED
-    except Exception as exc:
-        status = config.RUN_FAILED
-        message = f"Calculation failed: {db.sanitize_error(exc)}"
-        processed = skipped = n_uy = n_fy = 0
-        try:
-            db.clear_batch_results(batch_id)
-            db.set_batch_status(batch_id, config.BATCH_FAILED)
-        except Exception:
-            pass
-
-    finished_at = datetime.now()
-    duration_ms = int((time.perf_counter() - t0) * 1000)
-    run_id = db.insert_run_log(
-        run_type=config.RUN_TYPE_CALC,
-        batch_id=batch_id,
-        batch_name=batch_name,
-        trigger_source=trigger,
-        status=status,
-        started_at=started_at,
-        finished_at=finished_at,
-        duration_ms=duration_ms,
-        lobs_processed=processed,
-        lobs_skipped=skipped,
-        n_rows_uy=n_uy,
-        n_rows_fy=n_fy,
-        message=message,
-    )
-    return BatchRunSummary(
-        batch_id=batch_id,
-        batch_name=batch_name,
-        status=status,
-        run_id=run_id,
-        ok=status == config.RUN_SUCCESS,
-        lobs_processed=processed,
-        lobs_skipped=skipped,
-        n_rows_uy=n_uy,
-        n_rows_fy=n_fy,
-        duration_ms=duration_ms,
-        message=message,
-        started_at=started_at,
-        finished_at=finished_at,
-    )
-
-
-def run_all_batches(trigger: str = "Manual") -> list[BatchRunSummary]:
-    """Recalculate every batch that exists."""
-    batches = db.list_batches_raw()
-    return [run_batch_calculation(int(row.batch_id), trigger=trigger) for row in batches.itertuples(index=False)]
-
-
-def _resolve_batch_ids(selector: str | None) -> list[int]:
-    batches = db.list_batches_raw()
-    if selector is None:
-        return [int(v) for v in batches["batch_id"].tolist()]
-    text = selector.strip()
-    by_id = batches.loc[batches["batch_id"].astype(str) == text]
-    if not by_id.empty:
-        return [int(by_id.iloc[0]["batch_id"])]
-    by_name = batches.loc[batches["batch_name"].str.lower() == text.lower()]
-    if not by_name.empty:
-        return [int(by_name.iloc[0]["batch_id"])]
-    raise ValueError(f"No batch matches '{selector}'.")
-
-
-def _cli(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Run the reinsurance business plan calculation engine.")
-    parser.add_argument("--batch", help="Batch name or numeric id. Omit to recalculate all batches.")
-    parser.add_argument("--trigger", default="CLI", help="Label stored in the run log (default: CLI).")
-    args = parser.parse_args(argv)
-    try:
-        db.ensure_database()
-        batch_ids = _resolve_batch_ids(args.batch)
-        if not batch_ids:
-            print("No batches found. Create a batch from the Batch Administration page first.")
-            return 0
-        summaries = [run_batch_calculation(bid, trigger=args.trigger) for bid in batch_ids]
-    except (ValueError, db.DatabaseError, config.ConfigError) as exc:
-        print(f"ERROR: {exc}")
-        return 1
-
-    print(f"Recalculated {len(summaries)} batch(es):")
-    for s in summaries:
-        print(
-            f"  [{s.status}] {s.batch_name} (id={s.batch_id}) — "
-            f"LOBs {s.lobs_processed}/{s.lobs_processed + s.lobs_skipped}, "
-            f"UY rows {s.n_rows_uy}, FY rows {s.n_rows_fy}, {s.duration_ms} ms, run #{s.run_id}"
+        uy_df, fy_df, bp_codes, warnings = _calculate_batch(
+            batch["valuation_quarter"], batch["valuation_round"]
         )
-        print(f"      {s.message}")
-    return 0 if all(s.ok for s in summaries) else 1
+        lobs_processed = len(bp_codes)
+        uy_rows = len(uy_df)
+        fy_rows = len(fy_df)
+        rows_written = uy_rows + fy_rows
+
+        message = (
+            f"Calculated {lobs_processed} LOB(s) ({', '.join(bp_codes)}). "
+            f"Wrote {uy_rows} UY rows and {fy_rows} FY rows to DWD."
+        )
+        if warnings:
+            message += " Warnings: " + " | ".join(warnings)
+        message = _truncate(message)
+
+        uy_records = _uy_records(batch_id, uy_df)
+        fy_records = _fy_records(batch_id, fy_df)
+
+        with db.get_engine().begin() as conn:
+            conn.execute(
+                text("DELETE FROM dwd_uy_result WHERE batch_id = :batch_id"),
+                {"batch_id": batch_id},
+            )
+            conn.execute(
+                text("DELETE FROM dwd_fy_result WHERE batch_id = :batch_id"),
+                {"batch_id": batch_id},
+            )
+            if uy_records:
+                conn.execute(text(_INSERT_UY_SQL), uy_records)
+            if fy_records:
+                conn.execute(text(_INSERT_FY_SQL), fy_records)
+            conn.execute(
+                text(
+                    """
+                    UPDATE dwd_run_log
+                    SET status = 'SUCCESS',
+                        finished_at = NOW(3),
+                        lobs_processed = :lobs,
+                        rows_written = :rows,
+                        message = :message
+                    WHERE run_id = :run_id
+                    """
+                ),
+                {
+                    "lobs": lobs_processed,
+                    "rows": rows_written,
+                    "message": message,
+                    "run_id": run_id,
+                },
+            )
+        status = "SUCCESS"
+    except Exception as exc:  # calculation / write failure -> log and return
+        message = _truncate(f"{type(exc).__name__}: {exc}")
+        lobs_processed = 0
+        uy_rows = 0
+        fy_rows = 0
+        with db.get_engine().begin() as conn:
+            conn.execute(
+                text(
+                    """
+                    UPDATE dwd_run_log
+                    SET status = 'FAILED',
+                        finished_at = NOW(3),
+                        lobs_processed = 0,
+                        rows_written = 0,
+                        message = :message
+                    WHERE run_id = :run_id
+                    """
+                ),
+                {"message": message, "run_id": run_id},
+            )
+
+    started_at, finished_at = _read_log_times(run_id)
+    return RunResult(
+        run_id=run_id,
+        batch_id=batch["batch_id"],
+        batch_name=batch["batch_name"],
+        status=status,
+        lobs_processed=lobs_processed,
+        uy_rows=uy_rows,
+        fy_rows=fy_rows,
+        rows_written=uy_rows + fy_rows,
+        started_at=started_at,
+        finished_at=finished_at,
+        message=message,
+    )
+
+
+def run_all_batches() -> list[RunResult]:
+    """Calculate every batch in chronological order."""
+    batches = db.read_sql(
+        """
+        SELECT batch_id
+        FROM ods_batch
+        ORDER BY valuation_quarter, valuation_round
+        """
+    )
+    return [run_batch(int(batch_id)) for batch_id in batches["batch_id"].tolist()]
+
+
+def _print_result(result: RunResult) -> None:
+    print(f"[{result.status}] {result.batch_name} (batch_id={result.batch_id}) - {result.message}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Calculate business-plan results for one or all batches."
+    )
+    parser.add_argument(
+        "--init-db",
+        action="store_true",
+        help="Create/refresh DWD tables and ADS views (idempotent).",
+    )
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--batch-id", type=int, help="Calculate one batch by batch_id.")
+    group.add_argument("--all", action="store_true", help="Calculate all batches (default).")
+    args = parser.parse_args(argv)
+
+    if args.init_db:
+        db.init_schema()
+        print("Schema initialised.")
+        if args.batch_id is None and not args.all:
+            return 0
+
+    if args.batch_id is not None:
+        results = [run_batch(args.batch_id)]
+    else:
+        results = run_all_batches()
+
+    if not results:
+        print("No batches found.")
+        return 0
+
+    for result in results:
+        _print_result(result)
+    return 1 if any(result.status != "SUCCESS" for result in results) else 0
 
 
 if __name__ == "__main__":
-    sys.exit(_cli())
+    sys.exit(main())
