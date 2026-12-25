@@ -100,4 +100,4 @@ Ignore the git history, don't refer to the code committed previously.
 
 Document the technical design in a .md file.
 
-As this is a simple demo, please do the tests at a later stage.
+As this is a simple demo, pelase do tests on a later stage.
